@@ -120,12 +120,34 @@ def format_money(value: MoneyInput, *, currency: str = "$") -> str:
     return f"{currency}{format(amount, 'f')}"
 
 
+def _work_precision(*values: Decimal) -> int:
+    return max(
+        50,
+        max((max(0, value.adjusted()) + len(value.as_tuple().digits) + 16) for value in values),
+    )
+
+
 def add_money(left: MoneyInput, right: MoneyInput) -> Decimal:
-    return parse_money(left) + parse_money(right)
+    left_value, right_value = parse_money(left), parse_money(right)
+    with localcontext() as ctx:
+        ctx.prec = _work_precision(left_value, right_value)
+        return left_value + right_value
 
 
 def subtract_money(left: MoneyInput, right: MoneyInput) -> Decimal:
-    result = parse_money(left) - parse_money(right)
+    left_value, right_value = parse_money(left), parse_money(right)
+    with localcontext() as ctx:
+        ctx.prec = _work_precision(left_value, right_value)
+        result = left_value - right_value
     if result < 0:
         raise MoneyError("Insufficient funds.")
     return result
+
+
+def divide_money(value: MoneyInput, divisor: int) -> Decimal:
+    if isinstance(divisor, bool) or not isinstance(divisor, int) or divisor <= 0:
+        raise MoneyError("Divisor must be a positive integer.")
+    amount = parse_money(value)
+    with localcontext() as ctx:
+        ctx.prec = _work_precision(amount) + 8
+        return amount / Decimal(divisor)
