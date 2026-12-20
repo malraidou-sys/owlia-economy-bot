@@ -213,21 +213,22 @@ def test_entity_deletion_removes_foreign_key_dependents(tmp_path):
         conn.commit()
 
     with database.get_db() as conn:
-        for table, column in [
-            ("parties", "party_id"),
-            ("loan_requests", "company_id"),
-            ("loan_payments", "request_id"),
-            ("board_elections", "company_id"),
-            ("board_candidates", "election_id"),
-            ("board_votes", "election_id"),
-            ("company_votes", "company_id"),
-            ("company_ballots", "vote_id"),
-            ("market_orders", "party_id"),
-            ("market_order_status", "order_id"),
-            ("market_acceptances", "order_id"),
-            ("counter_offers", "order_id"),
-        ]:
+        checks = [
+            ("parties", "party_id", "demo"),
+            ("loan_requests", "company_id", "demo"),
+            ("loan_payments", "request_id", loan_id),
+            ("board_elections", "company_id", "demo"),
+            ("board_candidates", "election_id", election_id),
+            ("board_votes", "election_id", election_id),
+            ("company_votes", "company_id", "demo"),
+            ("company_ballots", "vote_id", vote_id),
+            ("market_orders", "party_id", "demo"),
+            ("market_order_status", "order_id", order_id),
+            ("market_acceptances", "order_id", order_id),
+            ("counter_offers", "order_id", order_id),
+        ]
+        for table, column, value in checks:
             assert conn.execute(
                 f"SELECT COUNT(*) FROM {table} WHERE {column} = ?",
-                ("demo",) if column in ("party_id", "company_id") else (-1,),
+                (value,),
             ).fetchone()[0] == 0
