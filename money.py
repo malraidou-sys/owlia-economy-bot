@@ -109,14 +109,14 @@ def format_money(value: MoneyInput, *, currency: str = "$") -> str:
     for suffix, factor in reversed(tuple(_SUFFIXES.items())):
         if factor <= amount < factor * Decimal(1000):
             with localcontext() as ctx:
-                ctx.prec = max(10050, len(amount.as_tuple().digits) + 40)
+                ctx.prec = max(10050, _work_precision(amount) + 16)
                 scaled = amount / factor
                 rendered = format(scaled.quantize(Decimal("0.01")), "f").rstrip("0").rstrip(".")
             return f"{currency}{rendered}{suffix}"
     if amount >= Decimal("1e33"):
         exponent = amount.adjusted()
         with localcontext() as ctx:
-            ctx.prec = max(10050, len(amount.as_tuple().digits) + 40)
+            ctx.prec = max(10050, _work_precision(amount) + 16)
             mantissa = amount.scaleb(-exponent)
             rendered = format(mantissa.quantize(Decimal("0.01")), "f").rstrip("0").rstrip(".")
         return f"{currency}{rendered}e{exponent}"
