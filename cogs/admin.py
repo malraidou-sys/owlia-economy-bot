@@ -542,7 +542,7 @@ class AdminCog(commands.Cog):
         )
         embed.add_field(name="User", value=target.mention, inline=True)
         embed.add_field(name="Amount Added", value=format_money(amount), inline=True)
-        embed.add_field(name="New Wallet Balance", value=format_money(wallet + amount), inline=True)
+        embed.add_field(name="New Wallet Balance", value=format_money(add_money(wallet, amount)), inline=True)
         embed.set_footer(text=f"Added by {interaction.user.display_name}")
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
