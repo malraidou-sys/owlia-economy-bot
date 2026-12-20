@@ -10,6 +10,25 @@ DB_NAME = "server_economy.db"
 def get_db():
     conn = sqlite3.connect(DB_NAME, timeout=30.0)
     conn.row_factory = sqlite3.Row
+    sync_state = {"suppressed": False}
+
+    def decimal_add(left, right):
+        return format(money_from_db(left) + money_from_db(right), "f")
+
+    def decimal_delta(old_value, new_value):
+        return format(money_from_db(new_value) - money_from_db(old_value), "f")
+
+    def wallet_sync_suppressed():
+        return int(sync_state["suppressed"])
+
+    def set_wallet_sync_suppressed(value):
+        sync_state["suppressed"] = bool(value)
+        return 1
+
+    conn.create_function("decimal_add", 2, decimal_add)
+    conn.create_function("decimal_delta", 2, decimal_delta)
+    conn.create_function("wallet_sync_suppressed", 0, wallet_sync_suppressed)
+    conn.create_function("set_wallet_sync_suppressed", 1, set_wallet_sync_suppressed)
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 30000")
     return conn
@@ -47,6 +66,30 @@ def init_db():
             """
             INSERT OR IGNORE INTO wallet_accounts (user_id, wallet, savings)
             SELECT user_id, CAST(balance AS TEXT), '0' FROM users
+            """
+        )
+
+        cursor.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS users_wallet_insert_sync
+            AFTER INSERT ON users
+            BEGIN
+                INSERT OR IGNORE INTO wallet_accounts (user_id, wallet, savings)
+                VALUES (NEW.user_id, CAST(NEW.balance AS TEXT), '0');
+            END
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS users_wallet_update_sync
+            AFTER UPDATE OF balance ON users
+            WHEN wallet_sync_suppressed() = 0 AND NEW.balance IS NOT OLD.balance
+            BEGIN
+                UPDATE wallet_accounts
+                SET wallet = decimal_add(wallet, decimal_delta(OLD.balance, NEW.balance)),
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE user_id = NEW.user_id;
+            END
             """
         )
 
@@ -1086,11 +1129,30 @@ def set_wallet_balances(cursor, user_id: int, *, wallet=None, savings=None):
     current_wallet, current_savings = get_wallet_balances(cursor, user_id)
     next_wallet = current_wallet if wallet is None else parse_money(wallet)
     next_savings = current_savings if savings is None else parse_money(savings)
-    cursor.execute(
-        """
-        UPDATE wallet_accounts
-        SET wallet = ?, savings = ?, updated_at = CURRENT_TIMESTAMP
-        WHERE user_id = ?
-        """,
-        (money_to_db(next_wallet), money_to_db(next_savings), user_id),
-    )
+    cursor.execute("SELECT set_wallet_sync_suppressed(1)")
+    try:
+        cursor.execute(
+            """
+            UPDATE wallet_accounts
+            SET wallet = ?, savings = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE user_id = ?
+            """,
+            (money_to_db(next_wallet), money_to_db(next_savings), user_id),
+        )
+        # Keep the legacy balance as a compatibility mirror while it can be
+        # represented by a finite SQLite REAL. Exact TEXT remains authoritative.
+        try:
+            legacy_value = float(next_wallet)
+            if legacy_value != float("inf") and legacy_value == legacy_value:
+                cursor.execute(
+                    """
+                    INSERT INTO users (user_id, balance, message_count, premium_credits)
+                    VALUES (?, ?, 0, 0)
+                    ON CONFLICT(user_id) DO UPDATE SET balance = excluded.balance
+                    """,
+                    (user_id, legacy_value),
+                )
+        except (OverflowError, ValueError):
+            pass
+    finally:
+        cursor.execute("SELECT set_wallet_sync_suppressed(0)")
