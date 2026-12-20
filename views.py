@@ -1348,7 +1348,7 @@ class PendingAcceptanceView(discord.ui.View):
                     seller_id,
                     self.order["party_id"],
                     self.acceptance["shares_count"],
-                    self.order["price_per_share"],
+                    self.acceptance["price_per_share"],
                     self.order["order_type"],
                     self.order["order_id"],
                     self.acceptance["acceptance_id"]
