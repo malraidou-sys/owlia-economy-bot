@@ -1710,7 +1710,7 @@ class HistoryView(discord.ui.View):
             cursor = conn.cursor()
             cursor.execute(
                 """
-                SELECT log_id, transaction_type, amount, description, party_id, timestamp
+                SELECT log_id, transaction_type, amount, amount_exact, description, party_id, timestamp
                 FROM transaction_log 
                 WHERE user_id = ? 
                 ORDER BY timestamp DESC 
