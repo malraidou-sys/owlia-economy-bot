@@ -1,5 +1,8 @@
 import sqlite3
 import datetime
+from decimal import Decimal
+
+from money import money_from_db, money_to_db, parse_money
 
 DB_NAME = "server_economy.db"
 
@@ -27,6 +30,23 @@ def init_db():
                 premium_credits INTEGER DEFAULT 0,
                 debt REAL DEFAULT 0
             )
+            """
+        )
+
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS wallet_accounts (
+                user_id INTEGER PRIMARY KEY,
+                wallet TEXT NOT NULL DEFAULT '0',
+                savings TEXT NOT NULL DEFAULT '0',
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        cursor.execute(
+            """
+            INSERT OR IGNORE INTO wallet_accounts (user_id, wallet, savings)
+            SELECT user_id, CAST(balance AS TEXT), '0' FROM users
             """
         )
 
@@ -1028,4 +1048,44 @@ async def execute_trade(
         VALUES (?, 'market_trade', ?, ?, ?)
         """,
         (seller_id, total_cost, f"Sold {shares:.2f} shares from order #{order_id}", party_id),
+    )
+
+
+def ensure_wallet_account(cursor, user_id: int):
+    """Create an exact wallet from the legacy balance once, without overwriting it."""
+    cursor.execute(
+        """
+        INSERT OR IGNORE INTO wallet_accounts (user_id, wallet, savings)
+        SELECT user_id, CAST(balance AS TEXT), '0' FROM users WHERE user_id = ?
+        """,
+        (user_id,),
+    )
+    cursor.execute(
+        "INSERT OR IGNORE INTO wallet_accounts (user_id, wallet, savings) VALUES (?, '0', '0')",
+        (user_id,),
+    )
+
+
+def get_wallet_balances(cursor, user_id: int):
+    """Return exact wallet and savings balances as Decimal values."""
+    ensure_wallet_account(cursor, user_id)
+    row = cursor.execute(
+        "SELECT wallet, savings FROM wallet_accounts WHERE user_id = ?",
+        (user_id,),
+    ).fetchone()
+    return money_from_db(row["wallet"]), money_from_db(row["savings"])
+
+
+def set_wallet_balances(cursor, user_id: int, *, wallet=None, savings=None):
+    """Update one or both exact account balances inside the caller's transaction."""
+    current_wallet, current_savings = get_wallet_balances(cursor, user_id)
+    next_wallet = current_wallet if wallet is None else parse_money(wallet)
+    next_savings = current_savings if savings is None else parse_money(savings)
+    cursor.execute(
+        """
+        UPDATE wallet_accounts
+        SET wallet = ?, savings = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE user_id = ?
+        """,
+        (money_to_db(next_wallet), money_to_db(next_savings), user_id),
     )
