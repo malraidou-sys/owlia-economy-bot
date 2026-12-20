@@ -232,3 +232,13 @@ def test_entity_deletion_removes_foreign_key_dependents(tmp_path):
                 f"SELECT COUNT(*) FROM {table} WHERE {column} = ?",
                 (value,),
             ).fetchone()[0] == 0
+
+
+def test_financial_validators_reject_negative_and_non_finite_values():
+    from safety import InputValidator
+
+    assert InputValidator.validate_amount(0, allow_zero=True)[0]
+    assert not InputValidator.validate_amount(-1, allow_zero=True)[0]
+    assert not InputValidator.validate_amount(float("nan"))[0]
+    assert not InputValidator.validate_amount(float("inf"))[0]
+    assert not InputValidator.validate_shares(float("nan"))[0]
