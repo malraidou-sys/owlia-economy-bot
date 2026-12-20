@@ -226,6 +226,7 @@ class MarketCog(commands.Cog):
                         (clean_party_id,),
                     )
                     if not cursor.fetchone():
+                        conn.rollback()
                         await modal_interaction.response.send_message(
                             "❌ This entity no longer exists.",
                             ephemeral=True,
@@ -355,6 +356,7 @@ class MarketCog(commands.Cog):
                     (clean_party_id,),
                 )
                 if not cursor.fetchone():
+                    conn.rollback()
                     await modal_interaction.response.send_message(
                         "❌ This entity no longer exists.",
                         ephemeral=True,
