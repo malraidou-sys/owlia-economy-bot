@@ -2,7 +2,7 @@ import discord
 import math
 from discord import app_commands
 from discord.ext import commands, tasks
-from database import get_db, get_user_managed_parties, is_company_shareholder, get_user_share_weight, delete_entity_data
+from database import adjust_wallet, get_db, get_user_managed_parties, get_wallet_balances, is_company_shareholder, get_user_share_weight, delete_entity_data
 import datetime
 from utils.errors import SmartErrorMessages
 from cogs.modals import ConfirmTransactionModal, ConfirmLoanRepaymentModal
@@ -204,9 +204,7 @@ class CompanyCog(commands.Cog):
                 )
                 return
 
-            cursor.execute("SELECT balance FROM users WHERE user_id = ?", (interaction.user.id,))
-            u_row = cursor.fetchone()
-            bal = u_row["balance"] if u_row else 0.0
+            bal, _ = get_wallet_balances(cursor, interaction.user.id)
 
             if bal < amount:
                 await interaction.response.send_message(
@@ -222,17 +220,15 @@ class CompanyCog(commands.Cog):
                 cursor.execute("BEGIN IMMEDIATE")
 
                 # Revalidate both accounts at confirmation time.
-                cursor.execute(
-                    "UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
-                    (amount, interaction.user.id, amount),
-                )
-                if cursor.rowcount != 1:
+                live_wallet, _ = get_wallet_balances(cursor, interaction.user.id)
+                if live_wallet < amount:
                     conn.rollback()
                     await modal_interaction.response.send_message(
                         "❌ Your balance changed and is no longer sufficient for this investment.",
                         ephemeral=True,
                     )
                     return
+                adjust_wallet(cursor, interaction.user.id, -amount)
 
                 cursor.execute(
                     "UPDATE parties SET treasury = treasury + ? WHERE party_id = ? AND is_company = 1",
@@ -801,13 +797,10 @@ class CompanyCog(commands.Cog):
                     return
 
                 cursor.execute(
-                    """
-                    INSERT INTO users (user_id, balance, message_count, premium_credits)
-                    VALUES (?, ?, 0, 0)
-                    ON CONFLICT(user_id) DO UPDATE SET balance = balance + excluded.balance
-                    """,
-                    (loan["user_id"], loan_amount),
+                    "INSERT OR IGNORE INTO users (user_id, balance, message_count, premium_credits) VALUES (?, 0, 0, 0)",
+                    (loan["user_id"],),
                 )
+                adjust_wallet(cursor, loan["user_id"], loan_amount)
 
                 # Log transaction
                 cursor.execute(
@@ -1043,20 +1036,15 @@ class CompanyCog(commands.Cog):
                 live_total = live_loan["amount"] + (
                     live_loan["amount"] * live_loan["interest_rate"] / 100
                 )
-                cursor.execute(
-                    """
-                    UPDATE users SET balance = balance - ?
-                    WHERE user_id = ? AND balance >= ?
-                    """,
-                    (live_total, interaction.user.id, live_total),
-                )
-                if cursor.rowcount != 1:
+                live_wallet, _ = get_wallet_balances(cursor, interaction.user.id)
+                if live_wallet < live_total:
                     conn.rollback()
                     await modal_interaction.response.send_message(
                         "❌ Your balance changed and is no longer sufficient to repay this loan.",
                         ephemeral=True,
                     )
                     return
+                adjust_wallet(cursor, interaction.user.id, -live_total)
 
                 cursor.execute(
                     "UPDATE parties SET treasury = treasury + ? WHERE party_id = ?",
