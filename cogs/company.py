@@ -1168,9 +1168,15 @@ class CompanyCog(commands.Cog):
                 partners = cursor.fetchall()
                 
                 if not is_admin:
+                    is_partner = any(p["user_id"] == interaction.user.id for p in partners)
+                    if not is_partner:
+                        await interaction.followup.send(
+                            "❌ Only a current partner or an administrator can delete this partnership."
+                        )
+                        return
                     if len(partners) > 1:
                         await interaction.followup.send(
-                            "❌ Partnership deletion requires all partners to agree. Use admin command or have all partners vote."
+                            "❌ Partnership deletion requires approval from all partners. Use the partnership dissolution vote."
                         )
                         return
 
