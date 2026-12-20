@@ -2,7 +2,7 @@ import discord
 import math
 from discord import app_commands
 from discord.ext import commands
-from database import get_db, get_order_acceptances, get_order_remaining_shares, get_total_accepted_shares
+from database import adjust_wallet, get_db, get_order_acceptances, get_order_remaining_shares, get_total_accepted_shares, get_wallet_balances
 from views import BuyFromBotView, ManageStockOrderSelect, MarketInteractView
 from utils.errors import SmartErrorMessages
 from cogs.modals import ConfirmPurchaseModal, ConfirmSellModal
@@ -117,12 +117,7 @@ class MarketCog(commands.Cog):
                     ephemeral=True,
                 )
                 return
-            cursor.execute(
-                "SELECT balance FROM users WHERE user_id = ?",
-                (interaction.user.id,),
-            )
-            user_row = cursor.fetchone()
-            user_bal = user_row["balance"] if user_row else 0.0
+            user_bal, _ = get_wallet_balances(cursor, interaction.user.id)
 
             if user_bal < total_cost:
                 await interaction.response.send_message(
@@ -170,17 +165,15 @@ class MarketCog(commands.Cog):
                                 ephemeral=True,
                             )
                             return
-                        cursor.execute(
-                            "UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
-                            (total_cost, interaction.user.id, total_cost),
-                        )
-                        if cursor.rowcount != 1:
+                        live_wallet, _ = get_wallet_balances(cursor, interaction.user.id)
+                        if live_wallet < total_cost:
                             conn.rollback()
                             await modal_interaction.response.send_message(
                                 "❌ Your balance changed and is no longer sufficient for this purchase.",
                                 ephemeral=True,
                             )
                             return
+                        adjust_wallet(cursor, interaction.user.id, -total_cost)
                         cursor.execute(
                             """
                             INSERT INTO shares (user_id, party_id, shares_owned) VALUES (?, ?, ?)
@@ -232,17 +225,15 @@ class MarketCog(commands.Cog):
                             ephemeral=True,
                         )
                         return
-                    cursor.execute(
-                        "UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
-                        (total_cost, interaction.user.id, total_cost),
-                    )
-                    if cursor.rowcount != 1:
+                    live_wallet, _ = get_wallet_balances(cursor, interaction.user.id)
+                    if live_wallet < total_cost:
                         conn.rollback()
                         await modal_interaction.response.send_message(
                             "❌ Your balance changed and is no longer sufficient for this order.",
                             ephemeral=True,
                         )
                         return
+                    adjust_wallet(cursor, interaction.user.id, -total_cost)
                     cursor.execute(
                         """
                         INSERT INTO market_orders (user_id, party_id, order_type, shares_count, price_per_share)
