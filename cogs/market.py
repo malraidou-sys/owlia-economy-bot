@@ -237,6 +237,7 @@ class MarketCog(commands.Cog):
                         (total_cost, interaction.user.id, total_cost),
                     )
                     if cursor.rowcount != 1:
+                        conn.rollback()
                         await modal_interaction.response.send_message(
                             "❌ Your balance changed and is no longer sufficient for this order.",
                             ephemeral=True,
@@ -370,6 +371,7 @@ class MarketCog(commands.Cog):
                     (shares, interaction.user.id, clean_party_id, shares),
                 )
                 if cursor.rowcount != 1:
+                    conn.rollback()
                     await modal_interaction.response.send_message(
                         "❌ Your share balance changed and you no longer own enough shares.",
                         ephemeral=True,
