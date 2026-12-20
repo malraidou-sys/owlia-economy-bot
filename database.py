@@ -825,6 +825,11 @@ async def execute_trade(
     if not order:
         raise ValueError("This market order is no longer active.")
 
+    if order_type == "SELL" and order["user_id"] != seller_id:
+        raise ValueError("Seller does not own this sell listing.")
+    if order_type == "BUY" and order["user_id"] != buyer_id:
+        raise ValueError("Buyer does not own this buy listing.")
+
     if shares > float(order["shares_count"]) + 1e-9:
         raise ValueError("The order no longer has enough shares remaining.")
 
@@ -900,8 +905,12 @@ async def execute_trade(
         (buyer_id, party_id, shares),
     )
     cursor.execute(
-        "UPDATE users SET balance = balance + ? WHERE user_id = ?",
-        (total_cost, seller_id),
+        """
+        INSERT INTO users (user_id, balance, message_count, premium_credits)
+        VALUES (?, ?, 0, 0)
+        ON CONFLICT(user_id) DO UPDATE SET balance = balance + excluded.balance
+        """,
+        (seller_id, total_cost),
     )
 
     treasury_shift = (trade_price - standard_price) * shares
