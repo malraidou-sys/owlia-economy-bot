@@ -21,6 +21,9 @@ def get_db():
     def wallet_sync_suppressed():
         return int(sync_state["suppressed"])
 
+    def decimal_is_negative(value):
+        return int(money_from_db(value) < 0)
+
     def set_wallet_sync_suppressed(value):
         sync_state["suppressed"] = bool(value)
         return 1
@@ -28,6 +31,7 @@ def get_db():
     conn.create_function("decimal_add", 2, decimal_add)
     conn.create_function("decimal_delta", 2, decimal_delta)
     conn.create_function("wallet_sync_suppressed", 0, wallet_sync_suppressed)
+    conn.create_function("decimal_is_negative", 1, decimal_is_negative)
     conn.create_function("set_wallet_sync_suppressed", 1, set_wallet_sync_suppressed)
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 30000")
@@ -76,6 +80,27 @@ def init_db():
             BEGIN
                 INSERT OR IGNORE INTO wallet_accounts (user_id, wallet, savings)
                 VALUES (NEW.user_id, CAST(NEW.balance AS TEXT), '0');
+            END
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS users_wallet_prevent_overdraft
+            BEFORE UPDATE OF balance ON users
+            WHEN wallet_sync_suppressed() = 0 AND NEW.balance IS NOT OLD.balance
+            BEGIN
+                SELECT CASE
+                    WHEN decimal_is_negative(
+                        decimal_add(
+                            COALESCE(
+                                (SELECT wallet FROM wallet_accounts WHERE user_id = OLD.user_id),
+                                CAST(OLD.balance AS TEXT)
+                            ),
+                            decimal_delta(OLD.balance, NEW.balance)
+                        )
+                    )
+                    THEN RAISE(ABORT, 'Insufficient exact wallet balance')
+                END;
             END
             """
         )
