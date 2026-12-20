@@ -218,13 +218,33 @@ class CompanyCog(commands.Cog):
         async def execute_investment(modal_interaction: discord.Interaction):
             with get_db() as conn:
                 cursor = conn.cursor()
-                
-                # Update user balance
-                cursor.execute("UPDATE users SET balance = balance - ? WHERE user_id = ?", (amount, interaction.user.id))
-                
-                # Update company treasury
-                cursor.execute("UPDATE parties SET treasury = treasury + ? WHERE party_id = ?", (amount, clean_id))
-                
+                cursor.execute("BEGIN IMMEDIATE")
+
+                # Revalidate both accounts at confirmation time.
+                cursor.execute(
+                    "UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
+                    (amount, interaction.user.id, amount),
+                )
+                if cursor.rowcount != 1:
+                    conn.rollback()
+                    await modal_interaction.response.send_message(
+                        "❌ Your balance changed and is no longer sufficient for this investment.",
+                        ephemeral=True,
+                    )
+                    return
+
+                cursor.execute(
+                    "UPDATE parties SET treasury = treasury + ? WHERE party_id = ? AND is_company = 1",
+                    (amount, clean_id),
+                )
+                if cursor.rowcount != 1:
+                    conn.rollback()
+                    await modal_interaction.response.send_message(
+                        "❌ This company is no longer available.",
+                        ephemeral=True,
+                    )
+                    return
+
                 # Track investment
                 cursor.execute(
                     """
