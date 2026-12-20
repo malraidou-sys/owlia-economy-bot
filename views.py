@@ -991,7 +991,12 @@ class OrderManageView(discord.ui.View):
     async def edit_price(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ):
-        """Open modal to edit order price."""
+        """Only the order owner may edit the listing."""
+        if interaction.user.id != self.order["user_id"]:
+            await interaction.response.send_message(
+                "❌ Only the order owner can edit this listing.", ephemeral=True
+            )
+            return
         modal = EditPriceModal(self.order, self.refresh_callback)
         await interaction.response.send_modal(modal)
 
@@ -1015,6 +1020,12 @@ class OrderManageView(discord.ui.View):
             if not current_order:
                 await interaction.response.send_message(
                     "❌ Order no longer exists.", ephemeral=True
+                )
+                return
+
+            if interaction.user.id != current_order["user_id"]:
+                await interaction.response.send_message(
+                    "❌ Only the order owner can cancel this listing.", ephemeral=True
                 )
                 return
 
@@ -1085,6 +1096,11 @@ class EditPriceModal(discord.ui.Modal, title="Edit Order Price"):
         self.refresh_callback = refresh_callback
     
     async def on_submit(self, interaction: discord.Interaction):
+        if interaction.user.id != self.order["user_id"]:
+            await interaction.response.send_message(
+                "❌ Only the order owner can edit this listing.", ephemeral=True
+            )
+            return
         try:
             new_price = float(self.new_price.value)
             if new_price <= 0:
@@ -1328,6 +1344,11 @@ class CounterSelect(discord.ui.Select):
         self.refresh_callback = refresh_callback
 
     async def callback(self, interaction: discord.Interaction):
+        if interaction.user.id != self.order["user_id"]:
+            await interaction.response.send_message(
+                "❌ Only the order owner can accept counter-offers.", ephemeral=True
+            )
+            return
         selected_offer = self.counter_offers[self.values[0]]
         with get_db() as conn:
             cursor = conn.cursor()
