@@ -1,5 +1,6 @@
 import asyncio
 import sqlite3
+from decimal import Decimal
 
 import pytest
 
@@ -56,6 +57,8 @@ def test_sell_order_partial_fill_is_atomic(tmp_path):
     with database.get_db() as conn:
         assert conn.execute("SELECT balance FROM users WHERE user_id = 1").fetchone()[0] == 90.0
         assert conn.execute("SELECT balance FROM users WHERE user_id = 2").fetchone()[0] == 10.0
+        assert database.get_wallet_balances(conn.cursor(), 1)[0] == Decimal("90")
+        assert database.get_wallet_balances(conn.cursor(), 2)[0] == Decimal("10")
         assert conn.execute("SELECT shares_owned FROM shares WHERE user_id = 1 AND party_id = 'demo'").fetchone()[0] == 1.0
         assert conn.execute("SELECT shares_owned FROM shares WHERE user_id = 2 AND party_id = 'demo'").fetchone()[0] == 3.0
         assert conn.execute("SELECT shares_count FROM market_orders WHERE order_id = ?", (order_id,)).fetchone()[0] == 1.0
@@ -100,6 +103,8 @@ def test_buy_order_refunds_limit_price_difference(tmp_path):
     with database.get_db() as conn:
         assert conn.execute("SELECT balance FROM users WHERE user_id = 1").fetchone()[0] == 4.0
         assert conn.execute("SELECT balance FROM users WHERE user_id = 2").fetchone()[0] == 16.0
+        assert database.get_wallet_balances(conn.cursor(), 1)[0] == Decimal("4")
+        assert database.get_wallet_balances(conn.cursor(), 2)[0] == Decimal("16")
         assert conn.execute("SELECT shares_owned FROM shares WHERE user_id = 1 AND party_id = 'demo'").fetchone()[0] == 2.0
         assert conn.execute("SELECT shares_owned FROM shares WHERE user_id = 2 AND party_id = 'demo'").fetchone()[0] == 0.0
         assert conn.execute("SELECT COUNT(*) FROM market_orders WHERE order_id = ?", (order_id,)).fetchone()[0] == 0
