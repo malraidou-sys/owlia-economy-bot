@@ -52,9 +52,13 @@ def parse_money(value: MoneyInput, *, allow_zero: bool = True) -> Decimal:
                     exponent = int(suffix[3:])
                     if not 0 <= exponent <= 10000:
                         raise MoneyError("Exponent must be between 0 and 10000.")
-                    amount *= Decimal(10) ** exponent
+                    with localcontext() as ctx:
+                        ctx.prec = max(10050, len(amount.as_tuple().digits) + exponent + 8)
+                        amount = amount * (Decimal(10) ** exponent)
                 elif suffix in _SUFFIXES:
-                    amount *= _SUFFIXES[suffix]
+                    with localcontext() as ctx:
+                        ctx.prec = max(100, len(amount.as_tuple().digits) + 40)
+                        amount = amount * _SUFFIXES[suffix]
                 else:
                     raise MoneyError("Unknown money suffix.")
         except (InvalidOperation, OverflowError) as exc:
@@ -102,9 +106,9 @@ def format_money(value: MoneyInput, *, currency: str = "$") -> str:
     for suffix, factor in reversed(tuple(_SUFFIXES.items())):
         if amount >= factor:
             with localcontext() as ctx:
-                ctx.prec = max(40, len(amount.as_tuple().digits) + 8)
+                ctx.prec = max(10050, len(amount.as_tuple().digits) + 40)
                 scaled = amount / factor
-            rendered = format(scaled.quantize(Decimal("0.01")), "f").rstrip("0").rstrip(".")
+                rendered = format(scaled.quantize(Decimal("0.01")), "f").rstrip("0").rstrip(".")
             return f"{currency}{rendered}{suffix}"
     return f"{currency}{format(amount, 'f')}"
 
