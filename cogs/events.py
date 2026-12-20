@@ -1,5 +1,5 @@
 import discord
-from database import get_db
+from database import get_db, delete_entity_data
 from discord.ext import commands, tasks
 from views import StockBoardView
 import datetime
@@ -424,9 +424,7 @@ class EventsCog(commands.Cog):
                                 (comp_id, shares_add, sell_price)
                             )
                         elif vote["vote_type"] == "delete_company":
-                            cursor.execute("DELETE FROM parties WHERE party_id = ?", (comp_id,))
-                            cursor.execute("DELETE FROM shares WHERE party_id = ?", (comp_id,))
-                            cursor.execute("DELETE FROM market_orders WHERE party_id = ?", (comp_id,))
+                            delete_entity_data(cursor, comp_id)
 
             conn.commit()
 
