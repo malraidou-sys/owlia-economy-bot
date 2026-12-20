@@ -1109,67 +1109,133 @@ class CompanyCog(commands.Cog):
 
     @tasks.loop(seconds=60.0)
     async def process_loans(self):
-        """Check for overdue loans and mark as defaulted."""
+        """Settle overdue loans exactly once."""
+        notifications = []
         with get_db() as conn:
             cursor = conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE")
             now = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
-            
-            # Find overdue loans
+
             cursor.execute(
                 """
-                SELECT l.request_id, l.user_id, l.company_id, l.amount, l.interest_rate, p.name as company_name
+                SELECT l.request_id, l.user_id, l.company_id, l.amount,
+                       l.interest_rate, p.name AS company_name
                 FROM loan_requests l
                 JOIN parties p ON l.company_id = p.party_id
                 WHERE l.status = 'APPROVED' AND l.due_time <= ?
                 """,
-                (now,)
+                (now,),
             )
             overdue = cursor.fetchall()
-            
+
             for loan in overdue:
-                total_owed = loan["amount"] + (loan["amount"] * loan["interest_rate"] / 100)
-                
-                # Check if user has enough to auto-repay
-                cursor.execute("SELECT balance FROM users WHERE user_id = ?", (loan["user_id"],))
+                total_owed = loan["amount"] + (
+                    loan["amount"] * loan["interest_rate"] / 100
+                )
+                cursor.execute(
+                    "SELECT balance FROM users WHERE user_id = ?",
+                    (loan["user_id"],),
+                )
                 user_row = cursor.fetchone()
                 balance = user_row["balance"] if user_row else 0.0
-                
+
                 if balance >= total_owed:
-                    # Auto-repay
-                    cursor.execute("UPDATE users SET balance = balance - ? WHERE user_id = ?", (total_owed, loan["user_id"]))
-                    cursor.execute("UPDATE parties SET treasury = treasury + ? WHERE party_id = ?", (total_owed, loan["company_id"]))
                     cursor.execute(
-                        "UPDATE loan_requests SET status = 'REPAID' WHERE request_id = ?",
-                        (loan["request_id"],)
+                        """
+                        UPDATE loan_requests SET status = 'REPAID'
+                        WHERE request_id = ? AND status = 'APPROVED'
+                        """,
+                        (loan["request_id"],),
+                    )
+                    if cursor.rowcount != 1:
+                        continue
+
+                    cursor.execute(
+                        """
+                        UPDATE users SET balance = balance - ?
+                        WHERE user_id = ? AND balance >= ?
+                        """,
+                        (total_owed, loan["user_id"], total_owed),
+                    )
+                    if cursor.rowcount != 1:
+                        cursor.execute(
+                            "UPDATE loan_requests SET status = 'APPROVED' WHERE request_id = ?",
+                            (loan["request_id"],),
+                        )
+                        continue
+
+                    cursor.execute(
+                        "UPDATE parties SET treasury = treasury + ? WHERE party_id = ?",
+                        (total_owed, loan["company_id"]),
                     )
                     cursor.execute(
-                        "INSERT INTO loan_payments (request_id, user_id, amount) VALUES (?, ?, ?)",
-                        (loan["request_id"], loan["user_id"], total_owed)
+                        """
+                        INSERT INTO loan_payments (request_id, user_id, amount)
+                        VALUES (?, ?, ?)
+                        """,
+                        (loan["request_id"], loan["user_id"], total_owed),
+                    )
+                    cursor.execute(
+                        """
+                        INSERT INTO transaction_log
+                        (user_id, transaction_type, amount, description, party_id)
+                        VALUES (?, 'repay_loan', ?, ?, ?)
+                        """,
+                        (
+                            loan["user_id"],
+                            -total_owed,
+                            f"Automatic repayment to {loan['company_name']}",
+                            loan["company_id"],
+                        ),
                     )
                 else:
-                    # Default the loan
                     cursor.execute(
-                        "UPDATE loan_requests SET status = 'DEFAULTED' WHERE request_id = ?",
-                        (loan["request_id"],)
+                        """
+                        UPDATE loan_requests SET status = 'DEFAULTED'
+                        WHERE request_id = ? AND status = 'APPROVED'
+                        """,
+                        (loan["request_id"],),
                     )
-                    # User goes into debt - they can't buy anything until fixed
+                    if cursor.rowcount != 1:
+                        continue
+
                     cursor.execute(
                         "UPDATE users SET debt = COALESCE(debt, 0) + ? WHERE user_id = ?",
-                        (total_owed, loan["user_id"])
+                        (total_owed, loan["user_id"]),
                     )
-                    
-                    # Notify user
-                    try:
-                        user = await self.bot.fetch_user(loan["user_id"])
-                        await user.send(
-                            f"💀 **LOAN DEFAULTED!** Your loan of **${loan['amount']:.2f}** from **{loan['company_name']}** has defaulted.\n"
-                            f"You now owe **${total_owed:.2f}** in debt. You cannot make purchases until this is paid off.\n"
-                            f"Use `/manage_debt` to see your debt status."
+                    cursor.execute(
+                        """
+                        INSERT INTO transaction_log
+                        (user_id, transaction_type, amount, description, party_id)
+                        VALUES (?, 'loan_default', 0, ?, ?)
+                        """,
+                        (
+                            loan["user_id"],
+                            f"Loan #{loan['request_id']} defaulted; debt increased by ${total_owed:.2f}",
+                            loan["company_id"],
+                        ),
+                    )
+                    notifications.append(
+                        (
+                            loan["user_id"],
+                            loan["amount"],
+                            total_owed,
+                            loan["company_name"],
                         )
-                    except:
-                        pass
-                
-                conn.commit()
+                    )
+
+            conn.commit()
+
+        for user_id, principal, total_owed, company_name in notifications:
+            try:
+                user = await self.bot.fetch_user(user_id)
+                await user.send(
+                    f"Your loan of **${principal:.2f}** from **{company_name}** has defaulted. "
+                    f"Your recorded debt is now **${total_owed:.2f}**. "
+                    "Use /manage_debt to view your debt status."
+                )
+            except (discord.Forbidden, discord.NotFound):
+                pass
 
     @app_commands.command(
         name="manage_debt",
