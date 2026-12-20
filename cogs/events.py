@@ -390,6 +390,9 @@ class EventsCog(commands.Cog):
                     (u_id, salary, f"Six-hour salary from {comp_id}", comp_id),
                 )
 
+            # Commit payroll before vote processing performs Discord network calls.
+            conn.commit()
+
             cursor.execute("SELECT * FROM company_votes WHERE status = 'OPEN'")
             votes = cursor.fetchall()
 
