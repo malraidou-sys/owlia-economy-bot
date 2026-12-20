@@ -303,7 +303,7 @@ class EventsCog(commands.Cog):
                     )
                     
                     # Sync permissions for this company
-                    guild = self.bot.get_guild(1533217862100062238)  # TODO: Get from config
+                    guild = self.bot.get_guild(self.bot.GUILD_ID) if self.bot.GUILD_ID else None
                     if guild:
                         company_cog = self.bot.get_cog("CompanyCog")
                         if company_cog:
