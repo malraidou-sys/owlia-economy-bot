@@ -1149,6 +1149,17 @@ def get_wallet_balances(cursor, user_id: int):
     return money_from_db(row["wallet"]), money_from_db(row["savings"])
 
 
+def adjust_wallet(cursor, user_id: int, delta):
+    """Apply a signed exact wallet delta inside the caller's transaction."""
+    current_wallet, current_savings = get_wallet_balances(cursor, user_id)
+    delta_value = money_from_db(delta)
+    next_wallet = add_signed_money(current_wallet, delta_value)
+    if next_wallet < 0:
+        raise ValueError("Insufficient wallet balance.")
+    set_wallet_balances(cursor, user_id, wallet=next_wallet)
+    return next_wallet
+
+
 def set_wallet_balances(cursor, user_id: int, *, wallet=None, savings=None):
     """Update one or both exact account balances inside the caller's transaction."""
     current_wallet, current_savings = get_wallet_balances(cursor, user_id)
