@@ -92,7 +92,7 @@ class CompanyCog(commands.Cog):
             else:  # corporation
                 total_shares = 20.0
 
-        if total_shares <= 0:
+        if not math.isfinite(total_shares) or total_shares <= 0:
             await interaction.followup.send("❌ Total shares must be greater than zero.")
             return
 
@@ -185,7 +185,7 @@ class CompanyCog(commands.Cog):
         # DO NOT defer here - modals require response.send_modal()
         clean_id = company_id.strip().lower()
 
-        if amount <= 0:
+        if not math.isfinite(amount) or amount <= 0:
             await interaction.response.send_message(
                 SmartErrorMessages.invalid_amount(amount),
                 ephemeral=True
@@ -1364,7 +1364,7 @@ class CompanyCog(commands.Cog):
     ):
         await interaction.response.defer(ephemeral=True)
 
-        if amount <= 0:
+        if not math.isfinite(amount) or amount <= 0:
             await interaction.followup.send(
                 SmartErrorMessages.invalid_amount(amount),
                 ephemeral=True
@@ -1451,7 +1451,7 @@ class CompanyCog(commands.Cog):
             return
 
         if salary is not None:
-            if salary < 0:
+            if not math.isfinite(salary) or salary < 0:
                 await interaction.followup.send("❌ Salary cannot be negative.")
                 return
             if not employee:
