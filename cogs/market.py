@@ -118,6 +118,37 @@ class MarketCog(commands.Cog):
                 async def execute_direct_purchase(modal_interaction: discord.Interaction):
                     with get_db() as conn:
                         cursor = conn.cursor()
+                        cursor.execute("BEGIN IMMEDIATE")
+                        cursor.execute(
+                            "SELECT treasury, total_shares FROM parties WHERE party_id = ?",
+                            (clean_party_id,),
+                        )
+                        live_party = cursor.fetchone()
+                        if not live_party or live_party["total_shares"] <= 0:
+                            await modal_interaction.response.send_message(
+                                "❌ This entity is no longer available.",
+                                ephemeral=True,
+                            )
+                            return
+                        cursor.execute(
+                            "SELECT COALESCE(SUM(shares_owned), 0) AS owned FROM shares WHERE party_id = ?",
+                            (clean_party_id,),
+                        )
+                        live_owned = cursor.fetchone()["owned"]
+                        available_ai_shares = max(0.0, live_party["total_shares"] - live_owned)
+                        live_price = live_party["treasury"] / live_party["total_shares"]
+                        if available_ai_shares < shares:
+                            await modal_interaction.response.send_message(
+                                f"❌ Only {available_ai_shares:.2f} unissued shares remain.",
+                                ephemeral=True,
+                            )
+                            return
+                        if abs(live_price - actual_price) > 1e-9:
+                            await modal_interaction.response.send_message(
+                                "❌ The share price changed while the confirmation was open. Please create the purchase again.",
+                                ephemeral=True,
+                            )
+                            return
                         cursor.execute(
                             "UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
                             (total_cost, interaction.user.id, total_cost),
