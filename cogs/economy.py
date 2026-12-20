@@ -432,15 +432,14 @@ class EconomyCog(commands.Cog):
             await interaction.followup.send(f"❌ {msg}", ephemeral=True)
             return
         
-        # Safety: Validate bid amount
-        if bid_amount > 0:
-            valid, msg = InputValidator.validate_amount(bid_amount, allow_zero=False)
-            if not valid:
-                await interaction.followup.send(
-                    SmartErrorMessages.invalid_amount(bid_amount),
-                    ephemeral=True
-                )
-                return
+        # Zero selects the default opening bid; negative and non-finite bids are invalid.
+        valid, msg = InputValidator.validate_amount(bid_amount, allow_zero=True)
+        if not valid:
+            await interaction.followup.send(
+                SmartErrorMessages.invalid_amount(bid_amount),
+                ephemeral=True
+            )
+            return
         
         guild_id = interaction.guild_id
         clean_party_id = party_id.strip().lower()
@@ -481,10 +480,14 @@ class EconomyCog(commands.Cog):
                 return
             offer = bid_amount
 
-        if party["treasury"] < offer:
+        available_treasury = party["treasury"]
+        if current_bid and current_bid["party_id"] == clean_party_id:
+            available_treasury += current_bid["amount"]
+
+        if available_treasury < offer:
             await interaction.followup.send(
                 SmartErrorMessages.insufficient_treasury(
-                    party["treasury"],
+                    available_treasury,
                     offer,
                     party["name"]
                 ),
@@ -494,11 +497,48 @@ class EconomyCog(commands.Cog):
 
         with get_db() as conn:
             cursor = conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE")
+
+            # Refund the previous bidder before charging the new high bid.
+            if current_bid:
+                cursor.execute(
+                    "UPDATE parties SET treasury = treasury + ? WHERE party_id = ?",
+                    (current_bid["amount"], current_bid["party_id"]),
+                )
+                if cursor.rowcount != 1:
+                    conn.rollback()
+                    await interaction.followup.send(
+                        "❌ The previous bid could not be settled. Please retry.",
+                        ephemeral=True,
+                    )
+                    return
+                if current_bid.get("user_id"):
+                    cursor.execute(
+                        """
+                        INSERT INTO transaction_log
+                        (user_id, transaction_type, amount, description, party_id)
+                        VALUES (?, 'party_bid_refund', ?, ?, ?)
+                        """,
+                        (
+                            current_bid["user_id"],
+                            current_bid["amount"],
+                            "Previous bid refunded after being outbid",
+                            current_bid["party_id"],
+                        ),
+                    )
+
             cursor.execute(
-                "UPDATE parties SET treasury = treasury - ? WHERE party_id = ?",
-                (offer, clean_party_id),
+                "UPDATE parties SET treasury = treasury - ? WHERE party_id = ? AND treasury >= ?",
+                (offer, clean_party_id, offer),
             )
-            
+            if cursor.rowcount != 1:
+                conn.rollback()
+                await interaction.followup.send(
+                    "❌ The party treasury changed and no longer has enough funds for this bid.",
+                    ephemeral=True,
+                )
+                return
+
             # Log transaction
             cursor.execute(
                 """
@@ -519,6 +559,7 @@ class EconomyCog(commands.Cog):
         task = self.bot.loop.create_task(timer_task())
         self.bot.ACTIVE_BIDS[guild_id] = {
             "party_id": clean_party_id,
+            "user_id": interaction.user.id,
             "amount": offer,
             "task": task,
         }
