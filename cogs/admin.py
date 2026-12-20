@@ -587,7 +587,8 @@ class AdminCog(commands.Cog):
         
         with get_db() as conn:
             cursor = conn.cursor()
-            
+            cursor.execute("BEGIN IMMEDIATE")
+
             # Check current balance
             cursor.execute(
                 "SELECT balance FROM users WHERE user_id = ?",
