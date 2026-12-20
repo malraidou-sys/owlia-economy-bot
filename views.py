@@ -1126,6 +1126,7 @@ class OrderManageView(discord.ui.View):
         """Cancel and delete the order."""
         with get_db() as conn:
             cursor = conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE")
             cursor.execute(
                 "SELECT * FROM market_orders WHERE order_id = ?",
                 (self.order["order_id"],),
@@ -1133,12 +1134,14 @@ class OrderManageView(discord.ui.View):
             current_order = cursor.fetchone()
 
             if not current_order:
+                conn.rollback()
                 await interaction.response.send_message(
                     "❌ Order no longer exists.", ephemeral=True
                 )
                 return
 
             if interaction.user.id != current_order["user_id"]:
+                conn.rollback()
                 await interaction.response.send_message(
                     "❌ Only the order owner can cancel this listing.", ephemeral=True
                 )
@@ -1148,8 +1151,12 @@ class OrderManageView(discord.ui.View):
             if current_order["order_type"] == "BUY":
                 refund = current_order["shares_count"] * current_order["price_per_share"]
                 cursor.execute(
-                    "UPDATE users SET balance = balance + ? WHERE user_id = ?",
-                    (refund, interaction.user.id),
+                    """
+                    INSERT INTO users (user_id, balance, message_count, premium_credits)
+                    VALUES (?, ?, 0, 0)
+                    ON CONFLICT(user_id) DO UPDATE SET balance = balance + excluded.balance
+                    """,
+                    (interaction.user.id, refund),
                 )
             else:
                 # Return shares to user
