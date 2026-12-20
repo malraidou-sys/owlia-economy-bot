@@ -8,7 +8,7 @@ from views import TreasuryPartySelect, HistoryView
 from safety import safety_wrapper, financial_safety, InputValidator
 from utils.errors import SmartErrorMessages
 from cogs.modals import ConfirmTransactionModal
-from money import MoneyError, format_money, parse_money
+from money import MoneyError, add_money, divide_money, format_money, parse_money, subtract_money
 
 
 class EconomyCog(commands.Cog):
@@ -147,12 +147,12 @@ class EconomyCog(commands.Cog):
                 set_wallet_balances(
                     cursor,
                     interaction.user.id,
-                    wallet=sender_wallet - amount,
+                    wallet=subtract_money(sender_wallet, amount),
                 )
                 set_wallet_balances(
                     cursor,
                     target.id,
-                    wallet=target_wallet + amount,
+                    wallet=add_money(target_wallet, amount),
                 )
                 
                 # Log transaction
@@ -207,7 +207,7 @@ class EconomyCog(commands.Cog):
         )
         embed.add_field(name="Wallet", value=format_money(wallet), inline=True)
         embed.add_field(name="Savings", value=format_money(savings), inline=True)
-        embed.add_field(name="Total", value=format_money(wallet + savings), inline=False)
+        embed.add_field(name="Total", value=format_money(add_money(wallet, savings)), inline=False)
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
     async def _move_wallet_funds(self, interaction, raw_amount: str, *, to_savings: bool):
@@ -220,9 +220,9 @@ class EconomyCog(commands.Cog):
             if keyword in {"all", "كامل", "كل"}:
                 amount = source
             elif keyword in {"half", "نص"}:
-                amount = source / 2
+                amount = divide_money(source, 2)
             elif keyword in {"quarter", "ربع"}:
-                amount = source / 4
+                amount = divide_money(source, 4)
             else:
                 try:
                     amount = parse_money(raw_amount, allow_zero=False)
@@ -253,8 +253,8 @@ class EconomyCog(commands.Cog):
                 set_wallet_balances(
                     cursor,
                     interaction.user.id,
-                    wallet=wallet - amount,
-                    savings=savings + amount,
+                    wallet=subtract_money(wallet, amount),
+                    savings=add_money(savings, amount),
                 )
                 tx_type = "deposit"
                 message = f"Moved {format_money(amount)} from wallet to savings."
@@ -262,8 +262,8 @@ class EconomyCog(commands.Cog):
                 set_wallet_balances(
                     cursor,
                     interaction.user.id,
-                    wallet=wallet + amount,
-                    savings=savings - amount,
+                    wallet=add_money(wallet, amount),
+                    savings=subtract_money(savings, amount),
                 )
                 tx_type = "withdraw"
                 message = f"Moved {format_money(amount)} from savings to wallet."
