@@ -153,3 +153,81 @@ def test_paycheck_schema_tracks_last_payment_time(tmp_path):
             for row in conn.execute("PRAGMA table_info(company_paychecks)").fetchall()
         }
         assert "last_paid_at" in columns
+
+
+def test_entity_deletion_removes_foreign_key_dependents(tmp_path):
+    make_database(tmp_path)
+    with database.get_db() as conn:
+        conn.execute(
+            "INSERT INTO parties (party_id, name, treasury, total_shares, is_company) VALUES ('demo', 'Demo', 100, 10, 1)"
+        )
+        conn.execute(
+            "INSERT INTO loan_requests (company_id, user_id, amount, duration_hours, status) VALUES ('demo', 1, 20, 24, 'APPROVED')"
+        )
+        loan_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        conn.execute(
+            "INSERT INTO loan_payments (request_id, user_id, amount) VALUES (?, 1, 5)",
+            (loan_id,),
+        )
+        conn.execute(
+            "INSERT INTO board_elections (company_id, seat_number, status) VALUES ('demo', 1, 'CLOSED')"
+        )
+        election_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        conn.execute(
+            "INSERT INTO board_candidates (election_id, user_id) VALUES (?, 2)",
+            (election_id,),
+        )
+        candidate_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        conn.execute(
+            "INSERT INTO board_votes (election_id, candidate_id, user_id, weight, company_id) VALUES (?, ?, 3, 1, 'demo')",
+            (election_id, candidate_id),
+        )
+        conn.execute(
+            "INSERT INTO company_votes (company_id, vote_type) VALUES ('demo', 'delete_company')"
+        )
+        vote_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        conn.execute(
+            "INSERT INTO company_ballots (vote_id, user_id, vote_choice, weight) VALUES (?, 3, 'YES', 1)",
+            (vote_id,),
+        )
+        conn.execute(
+            "INSERT INTO market_orders (user_id, party_id, order_type, shares_count, price_per_share) VALUES (1, 'demo', 'SELL', 1, 2)"
+        )
+        order_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        conn.execute(
+            "INSERT INTO market_order_status (order_id, status) VALUES (?, 'OPEN')",
+            (order_id,),
+        )
+        conn.execute(
+            "INSERT INTO market_acceptances (order_id, user_id, shares_count, price_per_share) VALUES (?, 2, 1, 2)",
+            (order_id,),
+        )
+        conn.execute(
+            "INSERT INTO counter_offers (order_id, user_id, price) VALUES (?, 3, 2)",
+            (order_id,),
+        )
+        conn.commit()
+
+    with database.get_db() as conn:
+        database.delete_entity_data(conn.cursor(), "demo")
+        conn.commit()
+
+    with database.get_db() as conn:
+        for table, column in [
+            ("parties", "party_id"),
+            ("loan_requests", "company_id"),
+            ("loan_payments", "request_id"),
+            ("board_elections", "company_id"),
+            ("board_candidates", "election_id"),
+            ("board_votes", "election_id"),
+            ("company_votes", "company_id"),
+            ("company_ballots", "vote_id"),
+            ("market_orders", "party_id"),
+            ("market_order_status", "order_id"),
+            ("market_acceptances", "order_id"),
+            ("counter_offers", "order_id"),
+        ]:
+            assert conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE {column} = ?",
+                ("demo",) if column in ("party_id", "company_id") else (-1,),
+            ).fetchone()[0] == 0
