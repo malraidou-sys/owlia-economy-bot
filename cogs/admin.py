@@ -659,6 +659,80 @@ class AdminCog(commands.Cog):
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @app_commands.command(
+        name="set_balance",
+        description="Set a user's wallet balance to an exact amount (Admin only).",
+    )
+    @app_commands.describe(
+        target="The user whose balance will be changed",
+        amount="The new balance (zero is allowed)",
+    )
+    @app_commands.default_permissions(administrator=True)
+    @safety_wrapper("admin")
+    @financial_safety(required_balance=False)
+    async def set_balance(
+        self, interaction: discord.Interaction, target: discord.User, amount: float
+    ):
+        valid, msg = InputValidator.validate_amount(amount, allow_zero=True)
+        if not valid:
+            await interaction.response.send_message(
+                SmartErrorMessages.invalid_amount(amount),
+                ephemeral=True,
+            )
+            return
+
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT balance FROM users WHERE user_id = ?",
+                (target.id,),
+            )
+            row = cursor.fetchone()
+            old_balance = row["balance"] if row else 0.0
+            difference = amount - old_balance
+
+            cursor.execute(
+                """
+                INSERT INTO users (user_id, balance, message_count, premium_credits)
+                VALUES (?, ?, 0, 0)
+                ON CONFLICT(user_id) DO UPDATE SET balance = excluded.balance
+                """,
+                (target.id, amount),
+            )
+            cursor.execute(
+                """
+                INSERT INTO transaction_log (user_id, transaction_type, amount, description, party_id)
+                VALUES (?, 'admin_set_balance', ?, ?, NULL)
+                """,
+                (
+                    target.id,
+                    difference,
+                    f"Admin set balance from ${old_balance:.2f} to ${amount:.2f}",
+                ),
+            )
+            cursor.execute(
+                """
+                INSERT INTO transaction_log (user_id, transaction_type, amount, description, party_id)
+                VALUES (?, 'admin_action', 0, ?, NULL)
+                """,
+                (
+                    interaction.user.id,
+                    f"Set {target.display_name}'s balance to ${amount:.2f}",
+                ),
+            )
+            conn.commit()
+
+        embed = discord.Embed(
+            title="Balance Updated",
+            color=discord.Color.blue(),
+            timestamp=datetime.datetime.now(),
+        )
+        embed.add_field(name="User", value=target.mention, inline=True)
+        embed.add_field(name="Previous Balance", value=f"${old_balance:.2f}", inline=True)
+        embed.add_field(name="New Balance", value=f"${amount:.2f}", inline=True)
+        embed.set_footer(text=f"Changed by {interaction.user.display_name}")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @app_commands.command(
         name="add_entity_balance",
         description="💵 Manually adds money to a party or company's treasury (Admin only)."
     )
