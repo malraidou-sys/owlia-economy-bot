@@ -784,7 +784,7 @@ def get_user_transactions(user_id: int, limit: int = 50, offset: int = 0):
         cursor = conn.cursor()
         cursor.execute(
             """
-            SELECT log_id, transaction_type, amount, description, party_id, timestamp
+            SELECT log_id, transaction_type, amount, amount_exact, description, party_id, timestamp
             FROM transaction_log 
             WHERE user_id = ? 
             ORDER BY timestamp DESC 
