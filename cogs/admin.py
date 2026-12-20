@@ -585,6 +585,7 @@ class AdminCog(commands.Cog):
             current_balance = row["balance"] if row else 0.0
             
             if current_balance <= 0:
+                conn.rollback()
                 await interaction.response.send_message(
                     f"ℹ️ {target.mention} already has **${current_balance:.2f}** (nothing to remove).",
                     ephemeral=True
