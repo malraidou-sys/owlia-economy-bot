@@ -141,11 +141,19 @@ class EconomyCog(commands.Cog):
         async def execute_payment(modal_interaction: discord.Interaction):
             with get_db() as conn:
                 cursor = conn.cursor()
-                
+                cursor.execute("BEGIN IMMEDIATE")
+
                 cursor.execute(
-                    "UPDATE users SET balance = balance - ? WHERE user_id = ?",
-                    (amount, interaction.user.id)
+                    "UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
+                    (amount, interaction.user.id, amount),
                 )
+                if cursor.rowcount != 1:
+                    conn.rollback()
+                    await modal_interaction.response.send_message(
+                        "❌ Your balance changed and is no longer sufficient for this payment.",
+                        ephemeral=True,
+                    )
+                    return
 
                 cursor.execute(
                     """
