@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+from decimal import Decimal
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -8,7 +9,7 @@ from views import TreasuryPartySelect, HistoryView
 from safety import safety_wrapper, financial_safety, InputValidator
 from utils.errors import SmartErrorMessages
 from cogs.modals import ConfirmTransactionModal
-from money import MoneyError, add_money, divide_money, format_money, parse_money, subtract_money
+from money import MoneyError, add_money, add_signed_money, divide_money, format_money, parse_money, subtract_money
 
 
 class EconomyCog(commands.Cog):
@@ -792,7 +793,7 @@ class EconomyCog(commands.Cog):
                     )
                 return
             
-            balance = user_data["balance"] or 0.0
+            balance, savings = get_wallet_balances(cursor, target_user.id)
             debt = user_data["debt"] or 0.0
             message_count = user_data["message_count"] or 0
             
@@ -866,7 +867,15 @@ class EconomyCog(commands.Cog):
             pending_loans = cursor.fetchall()
         
         # Calculate net worth
-        net_worth = balance + total_stock_value - debt
+        net_worth = add_signed_money(
+            add_signed_money(balance, Decimal(str(total_stock_value))),
+            -Decimal(str(debt)),
+        )
+        net_worth_text = (
+            f"-{format_money(abs(net_worth))}"
+            if net_worth < 0
+            else format_money(net_worth)
+        )
         
         # Build the embed
         is_self = target_user.id == interaction.user.id
@@ -886,10 +895,11 @@ class EconomyCog(commands.Cog):
         embed.add_field(
             name="💰 Financial Summary",
             value=(
-                f"**Balance:** ${balance:.2f}\n"
+                f"**Wallet:** {format_money(balance)}\n"
+                f"**Savings:** {format_money(savings)}\n"
                 f"**Stock Value:** ${total_stock_value:.2f}\n"
                 f"**Debt:** ${debt:.2f}\n"
-                f"**Net Worth:** **${net_worth:.2f}**"
+                f"**Net Worth:** **{net_worth_text}**"
             ),
             inline=False
         )
