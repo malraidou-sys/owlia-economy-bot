@@ -374,9 +374,10 @@ class CounterOfferModal(discord.ui.Modal, title="Submit Counter-Offer"):
         self.bot = bot_instance
 
     async def on_submit(self, interaction: discord.Interaction):
+        import math
         try:
             offer_price = float(self.price.value)
-            if offer_price <= 0:
+            if not math.isfinite(offer_price) or offer_price <= 0:
                 raise ValueError
         except ValueError:
             await interaction.response.send_message(
@@ -653,9 +654,10 @@ class ConfirmAcceptanceModal(discord.ui.Modal, title="Express Interest in Offer"
             )
             return
         
+        import math
         try:
             shares = float(shares_input.value)
-            if shares <= 0:
+            if not math.isfinite(shares) or shares <= 0:
                 raise ValueError
             if shares > self.max_shares:
                 await interaction.response.send_message(
@@ -847,6 +849,20 @@ class PartySetupModal(discord.ui.Modal, title="Add Initial Party"):
         except (ValueError, IndexError):
             await interaction.response.send_message(
                 "❌ Invalid format for Tax % and Shares. Use `tax, shares` format (e.g. `0, 20`).",
+                ephemeral=True,
+            )
+            return
+
+        import math
+        if (
+            not math.isfinite(tax)
+            or not math.isfinite(shares)
+            or tax < 0
+            or tax > 100
+            or shares <= 0
+        ):
+            await interaction.response.send_message(
+                "❌ Tax must be between 0 and 100, and starting shares must be positive.",
                 ephemeral=True,
             )
             return
