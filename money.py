@@ -104,7 +104,7 @@ def format_money(value: MoneyInput, *, currency: str = "$") -> str:
     if amount == 0:
         return f"{currency}0"
     for suffix, factor in reversed(tuple(_SUFFIXES.items())):
-        if amount >= factor:
+        if factor <= amount < factor * Decimal(1000):
             with localcontext() as ctx:
                 ctx.prec = max(10050, len(amount.as_tuple().digits) + 40)
                 scaled = amount / factor
