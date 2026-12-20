@@ -16,6 +16,20 @@ def init_db():
     with get_db() as conn:
         conn.execute("PRAGMA journal_mode = WAL")
         cursor = conn.cursor()
+
+        # Create the base users table before applying column migrations.
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                balance REAL DEFAULT 0,
+                message_count INTEGER DEFAULT 0,
+                premium_credits INTEGER DEFAULT 0,
+                debt REAL DEFAULT 0
+            )
+            """
+        )
+
         cursor.execute(
             """
             CREATE TABLE IF NOT EXISTS special_coupons (
