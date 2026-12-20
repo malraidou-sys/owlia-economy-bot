@@ -148,7 +148,8 @@ async def handle_entities(request):
         entities = get_all_entities()
         return web.json_response(entities, headers=CORS_HEADERS)
     except Exception as e:
-        return web.json_response({'error': str(e)}, status=500, headers=CORS_HEADERS)
+        print(f"Stock API error: {e}")
+        return web.json_response({'error': 'Internal server error'}, status=500, headers=CORS_HEADERS)
 
 async def handle_history(request):
     """GET /api/stock/history/{party_id}?days=7 - Get historical prices."""
@@ -156,12 +157,19 @@ async def handle_history(request):
     if not party_id:
         return web.json_response({'error': 'Missing party_id'}, status=400, headers=CORS_HEADERS)
 
-    days = int(request.query.get('days', 7))
+    try:
+        days = int(request.query.get('days', 7))
+    except (TypeError, ValueError):
+        return web.json_response({'error': 'days must be an integer'}, status=400, headers=CORS_HEADERS)
+    if not 1 <= days <= 3650:
+        return web.json_response({'error': 'days must be between 1 and 3650'}, status=400, headers=CORS_HEADERS)
+
     try:
         history = get_entity_history(party_id, days)
         return web.json_response({'party_id': party_id, 'history': history}, headers=CORS_HEADERS)
     except Exception as e:
-        return web.json_response({'error': str(e)}, status=500, headers=CORS_HEADERS)
+        print(f"Stock history API error: {e}")
+        return web.json_response({'error': 'Internal server error'}, status=500, headers=CORS_HEADERS)
 
 async def handle_orders(request):
     """GET /api/stock/orders/{party_id} - Get active orders for an entity."""
@@ -173,7 +181,8 @@ async def handle_orders(request):
         orders = get_entity_orders(party_id)
         return web.json_response(orders, headers=CORS_HEADERS)
     except Exception as e:
-        return web.json_response({'error': str(e)}, status=500, headers=CORS_HEADERS)
+        print(f"Stock API error: {e}")
+        return web.json_response({'error': 'Internal server error'}, status=500, headers=CORS_HEADERS)
 
 # ─── Server ─────────────────────────────────────────────────────
 async def start_stock_api_server():
