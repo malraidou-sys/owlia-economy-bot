@@ -592,6 +592,10 @@ HTML_TEMPLATE = """
         return sign + dollar + lead + '.' + decimals + suffixes[group];
     }
     function formatNumber(v) { return Number(v).toLocaleString(); }
+    function exactAmountSign(transaction) {
+        const value = String(transaction.amount_exact ?? transaction.amount ?? '0');
+        return value.startsWith('-') ? -1 : (value === '0' || value === '0.0' ? 0 : 1);
+    }
     function formatDate(d) { 
         if (!d) return '-';
         try { return new Date(d).toLocaleString(); } catch(e) { return d; }
@@ -702,7 +706,7 @@ HTML_TEMPLATE = """
             <tr>
                 <td><code>#${t.log_id}</code></td>
                 <td><code>${t.user_id}</code></td>
-                <td><span class="badge ${t.amount > 0 ? 'green' : t.amount < 0 ? 'red' : 'gray'}">${t.transaction_type}</span></td>
+                <td><span class="badge ${exactAmountSign(t) > 0 ? 'green' : exactAmountSign(t) < 0 ? 'red' : 'gray'}">${t.transaction_type}</span></td>
                 <td>${t.amount_exact ? formatExactMoney(t.amount_exact) : (t.amount !== 0 ? formatCurrency(t.amount) : '-')}</td>
                 <td>${t.party_id || '-'}</td>
                 <td style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${t.description || ''}">${t.description || '-'}</td>
