@@ -8,7 +8,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
 import discord
-from database import get_db, execute_trade, get_user_share_weight, get_order_remaining_shares
+from database import adjust_wallet, get_db, execute_trade, get_user_share_weight, get_order_remaining_shares, get_wallet_balances
 from money import format_money, money_from_db
 
 
@@ -265,12 +265,7 @@ class BuyFromBotView(discord.ui.View):
             cursor = conn.cursor()
             cursor.execute("BEGIN IMMEDIATE")
 
-            cursor.execute(
-                "SELECT balance FROM users WHERE user_id = ?",
-                (interaction.user.id,),
-            )
-            user_row = cursor.fetchone()
-            user_bal = user_row["balance"] if user_row else 0.0
+            user_bal, _ = get_wallet_balances(cursor, interaction.user.id)
 
             cursor.execute(
                 "SELECT treasury, total_shares FROM parties WHERE party_id = ?",
@@ -315,18 +310,16 @@ class BuyFromBotView(discord.ui.View):
                 )
                 return
 
-            # Deduct money from user
-            cursor.execute(
-                "UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
-                (total_cost, interaction.user.id, total_cost),
-            )
-            if cursor.rowcount != 1:
+            # Deduct money from the exact wallet
+            live_wallet, _ = get_wallet_balances(cursor, interaction.user.id)
+            if live_wallet < total_cost:
                 conn.rollback()
                 await interaction.response.send_message(
                     "❌ Your balance changed and is no longer sufficient.",
                     ephemeral=True,
                 )
                 return
+            adjust_wallet(cursor, interaction.user.id, -total_cost)
 
             # Give shares to user (bot's unissued shares)
             cursor.execute(
@@ -735,12 +728,7 @@ class ConfirmAcceptanceModal(discord.ui.Modal, title="Express Interest in Offer"
 
             if current_order["order_type"] == "SELL":
                 total_cost = shares * current_order["price_per_share"]
-                cursor.execute(
-                    "SELECT balance FROM users WHERE user_id = ?",
-                    (interaction.user.id,),
-                )
-                row = cursor.fetchone()
-                balance = row["balance"] if row else 0.0
+                balance, _ = get_wallet_balances(cursor, interaction.user.id)
                 if balance < total_cost:
                     conn.rollback()
                     await interaction.response.send_message(
@@ -1270,26 +1258,17 @@ class EditPriceModal(discord.ui.Modal, title="Edit Order Price"):
                 # quantity. Keep that escrow aligned with the edited limit.
                 adjustment = (new_price - old_price) * float(current["shares_count"])
                 if adjustment > 0:
-                    cursor.execute(
-                        "UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
-                        (adjustment, interaction.user.id, adjustment),
-                    )
-                    if cursor.rowcount != 1:
+                    live_wallet, _ = get_wallet_balances(cursor, interaction.user.id)
+                    if live_wallet < adjustment:
                         conn.rollback()
                         await interaction.response.send_message(
                             "❌ You do not have enough available balance to raise this buy order's price.",
                             ephemeral=True,
                         )
                         return
+                    adjust_wallet(cursor, interaction.user.id, -adjustment)
                 elif adjustment < 0:
-                    cursor.execute(
-                        """
-                        INSERT INTO users (user_id, balance, message_count, premium_credits)
-                        VALUES (?, ?, 0, 0)
-                        ON CONFLICT(user_id) DO UPDATE SET balance = balance + excluded.balance
-                        """,
-                        (interaction.user.id, -adjustment),
-                    )
+                    adjust_wallet(cursor, interaction.user.id, -adjustment)
 
             cursor.execute(
                 "UPDATE market_orders SET price_per_share = ? WHERE order_id = ?",
@@ -1542,15 +1521,8 @@ class CounterSelect(discord.ui.Select):
             )
 
             if self.order["order_type"] == "SELL":
-                cursor.execute(
-                    "SELECT balance FROM users WHERE user_id = ?", (buyer_id,)
-                )
-                user_row = cursor.fetchone()
-                if (
-                    not user_row
-                    or user_row["balance"]
-                    < selected_offer["price"] * self.order["shares_count"]
-                ):
+                buyer_wallet, _ = get_wallet_balances(cursor, buyer_id)
+                if buyer_wallet < selected_offer["price"] * self.order["shares_count"]:
                     await interaction.response.send_message(
                         "❌ User no longer has enough funds.", ephemeral=True
                     )
