@@ -710,7 +710,8 @@ class CompanyCog(commands.Cog):
 
         with get_db() as conn:
             cursor = conn.cursor()
-            
+            cursor.execute("BEGIN IMMEDIATE")
+
             # Get loan request
             cursor.execute(
                 """
@@ -724,6 +725,7 @@ class CompanyCog(commands.Cog):
             loan = cursor.fetchone()
             
             if not loan:
+                conn.rollback()
                 await interaction.followup.send(
                     SmartErrorMessages.loan_not_found(request_id),
                     ephemeral=True
@@ -731,6 +733,7 @@ class CompanyCog(commands.Cog):
                 return
 
             if loan["status"] != "PENDING":
+                conn.rollback()
                 await interaction.followup.send(f"❌ Loan request #{request_id} is already {loan['status']}.")
                 return
 
@@ -742,11 +745,13 @@ class CompanyCog(commands.Cog):
             )
 
             if not (is_admin or is_manager):
+                conn.rollback()
                 await interaction.followup.send(SmartErrorMessages.permission_denied("approve loans", "Manager"))
                 return
 
             if approve:
                 if loan["treasury"] < loan["amount"]:
+                    conn.rollback()
                     await interaction.followup.send(
                         SmartErrorMessages.insufficient_treasury(loan["treasury"], loan["amount"], loan["name"]),
                         ephemeral=True
@@ -760,24 +765,43 @@ class CompanyCog(commands.Cog):
                 # Update loan status
                 cursor.execute(
                     """
-                    UPDATE loan_requests 
+                    UPDATE loan_requests
                     SET status = 'APPROVED', approved_time = ?, due_time = ?, approved_by = ?
-                    WHERE request_id = ?
+                    WHERE request_id = ? AND status = 'PENDING'
                     """,
                     (now.strftime("%Y-%m-%d %H:%M:%S"), due_time.strftime("%Y-%m-%d %H:%M:%S"), interaction.user.id, request_id)
                 )
+                if cursor.rowcount != 1:
+                    conn.rollback()
+                    await interaction.followup.send(
+                        "❌ This loan request was already processed.",
+                        ephemeral=True,
+                    )
+                    return
 
-                # Transfer money to user
                 loan_amount = loan["amount"]
                 cursor.execute(
-                    "UPDATE users SET balance = balance + ? WHERE user_id = ?",
-                    (loan_amount, loan["user_id"])
+                    """
+                    UPDATE parties SET treasury = treasury - ?
+                    WHERE party_id = ? AND treasury >= ?
+                    """,
+                    (loan_amount, loan["company_id"], loan_amount),
                 )
-                
-                # Deduct from company treasury
+                if cursor.rowcount != 1:
+                    conn.rollback()
+                    await interaction.followup.send(
+                        "❌ The company treasury no longer has enough funds.",
+                        ephemeral=True,
+                    )
+                    return
+
                 cursor.execute(
-                    "UPDATE parties SET treasury = treasury - ? WHERE party_id = ?",
-                    (loan_amount, loan["company_id"])
+                    """
+                    INSERT INTO users (user_id, balance, message_count, premium_credits)
+                    VALUES (?, ?, 0, 0)
+                    ON CONFLICT(user_id) DO UPDATE SET balance = balance + excluded.balance
+                    """,
+                    (loan["user_id"], loan_amount),
                 )
 
                 # Log transaction
@@ -811,10 +835,17 @@ class CompanyCog(commands.Cog):
                 cursor.execute(
                     """
                     UPDATE loan_requests SET status = 'REJECTED', approved_by = ?
-                    WHERE request_id = ?
+                    WHERE request_id = ? AND status = 'PENDING'
                     """,
                     (interaction.user.id, request_id)
                 )
+                if cursor.rowcount != 1:
+                    conn.rollback()
+                    await interaction.followup.send(
+                        "❌ This loan request was already processed.",
+                        ephemeral=True,
+                    )
+                    return
                 conn.commit()
                 await interaction.followup.send(f"❌ Loan #{request_id} rejected.")
 
