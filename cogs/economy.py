@@ -471,12 +471,10 @@ class EconomyCog(commands.Cog):
                     )
                     return
                 cursor.execute(
-                    """
-                    INSERT INTO users (user_id, balance, message_count, premium_credits) VALUES (?, ?, 0, 0)
-                    ON CONFLICT(user_id) DO UPDATE SET balance = balance + ?
-                """,
-                    (target.id, amount, amount),
+                    "INSERT OR IGNORE INTO users (user_id, balance, message_count, premium_credits) VALUES (?, 0, 0, 0)",
+                    (target.id,),
                 )
+                adjust_wallet(cursor, target.id, amount)
                 
                 # Log transaction
                 cursor.execute(
