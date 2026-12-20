@@ -9,9 +9,11 @@ import json
 import sqlite3
 import datetime
 from aiohttp import web
+from dotenv import load_dotenv
 from database import get_db
 
 # ─── Configuration ──────────────────────────────────────────────
+load_dotenv()
 API_PORT = int(os.getenv("STOCK_API_PORT", "8082"))  # Main bot API uses 8081
 
 # ─── Database Helpers ──────────────────────────────────────────
