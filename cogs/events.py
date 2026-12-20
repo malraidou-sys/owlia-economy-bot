@@ -133,8 +133,10 @@ class EventsCog(commands.Cog):
                     return
 
         if len(message.content.strip()) > 4:
+            payout_notification = None
             with get_db() as conn:
                 cursor = conn.cursor()
+                cursor.execute("BEGIN IMMEDIATE")
 
                 cursor.execute(
                     """
@@ -184,18 +186,15 @@ class EventsCog(commands.Cog):
                     actual_payout = base_payout - tax_deducted
                     balance += actual_payout
 
-                    try:
-                        if tax_deducted > 0:
-                            await message.author.send(
-                                f"💸 You hit 50 non-spam messages! Earned **${actual_payout:.2f}** "
-                                f"(**${tax_deducted:.2f}** was deducted as party tax)."
-                            )
-                        else:
-                            await message.author.send(
-                                "💸 You hit 50 non-spam messages in designated channels and earned **$1.00**!"
-                            )
-                    except discord.Forbidden:
-                        pass
+                    if tax_deducted > 0:
+                        payout_notification = (
+                            f"💸 You hit 50 non-spam messages! Earned **${actual_payout:.2f}** "
+                            f"(**${tax_deducted:.2f}** was deducted as party tax)."
+                        )
+                    else:
+                        payout_notification = (
+                            "💸 You hit 50 non-spam messages in designated channels and earned **$1.00**!"
+                        )
 
                 cursor.execute(
                     "UPDATE users SET message_count = ?, balance = ? WHERE user_id = ?",
@@ -224,6 +223,12 @@ class EventsCog(commands.Cog):
                     cursor.execute("INSERT INTO stock_history (party_id, price) VALUES (?, ?)", (party_id, cur_price))
 
                 conn.commit()
+
+            if payout_notification:
+                try:
+                    await message.author.send(payout_notification)
+                except discord.Forbidden:
+                    pass
 
     @tasks.loop(seconds=60.0)
     async def process_board_elections(self):
