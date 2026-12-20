@@ -70,7 +70,12 @@ class MarketCog(commands.Cog):
             human_shares = h_row["h_shares"] if h_row and h_row["h_shares"] else 0.0
             ai_shares = party["total_shares"] - human_shares
 
-            if not party["is_company"] and party["is_setup"] == 1 and 0 < human_shares < party["total_shares"]:
+            if (
+                not party["is_company"]
+                and party["is_setup"] == 1
+                and 0 < human_shares < party["total_shares"]
+                and ai_shares >= shares
+            ):
                 embed = discord.Embed(
                     title=f"Buy from bot? (Price: ${standard_cost:.2f})",
                     description=f"Party in setup phase. Share cost: **${standard_cost:.2f}**.",
