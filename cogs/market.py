@@ -119,9 +119,15 @@ class MarketCog(commands.Cog):
                     with get_db() as conn:
                         cursor = conn.cursor()
                         cursor.execute(
-                            "UPDATE users SET balance = balance - ? WHERE user_id = ?",
-                            (total_cost, interaction.user.id),
+                            "UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
+                            (total_cost, interaction.user.id, total_cost),
                         )
+                        if cursor.rowcount != 1:
+                            await modal_interaction.response.send_message(
+                                "❌ Your balance changed and is no longer sufficient for this purchase.",
+                                ephemeral=True,
+                            )
+                            return
                         cursor.execute(
                             """
                             INSERT INTO shares (user_id, party_id, shares_owned) VALUES (?, ?, ?)
@@ -162,9 +168,15 @@ class MarketCog(commands.Cog):
                 with get_db() as conn:
                     cursor = conn.cursor()
                     cursor.execute(
-                        "UPDATE users SET balance = balance - ? WHERE user_id = ?",
-                        (total_cost, interaction.user.id),
+                        "UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
+                        (total_cost, interaction.user.id, total_cost),
                     )
+                    if cursor.rowcount != 1:
+                        await modal_interaction.response.send_message(
+                            "❌ Your balance changed and is no longer sufficient for this order.",
+                            ephemeral=True,
+                        )
+                        return
                     cursor.execute(
                         """
                         INSERT INTO market_orders (user_id, party_id, order_type, shares_count, price_per_share)
@@ -271,9 +283,15 @@ class MarketCog(commands.Cog):
                 # We reduce the user's shares and track them in the order
                 # This prevents double-selling
                 cursor.execute(
-                    "UPDATE shares SET shares_owned = shares_owned - ? WHERE user_id = ? AND party_id = ?",
-                    (shares, interaction.user.id, clean_party_id),
+                    "UPDATE shares SET shares_owned = shares_owned - ? WHERE user_id = ? AND party_id = ? AND shares_owned >= ?",
+                    (shares, interaction.user.id, clean_party_id, shares),
                 )
+                if cursor.rowcount != 1:
+                    await modal_interaction.response.send_message(
+                        "❌ Your share balance changed and you no longer own enough shares.",
+                        ephemeral=True,
+                    )
+                    return
                 cursor.execute(
                     """
                     INSERT INTO market_orders (user_id, party_id, order_type, shares_count, price_per_share)
