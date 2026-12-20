@@ -14,66 +14,68 @@ class EconomyCog(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
+        self._bid_lock = asyncio.Lock()
 
     async def conclude_bidding_war(self, guild_id: int):
-        bid_state = self.bot.ACTIVE_BIDS.get(guild_id)
-        if not bid_state:
-            return
+        async with self._bid_lock:
+            bid_state = self.bot.ACTIVE_BIDS.get(guild_id)
+            if not bid_state:
+                return
 
-        winning_party_id = bid_state["party_id"]
-        winning_bid = bid_state["amount"]
-        guild = self.bot.get_guild(guild_id)
+            winning_party_id = bid_state["party_id"]
+            winning_bid = bid_state["amount"]
+            guild = self.bot.get_guild(guild_id)
 
-        with get_db() as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT * FROM parties WHERE party_id = ?", (winning_party_id,)
-            )
-            party = cursor.fetchone()
-            cursor.execute(
-                "SELECT paid_channel_id, bids_channel_id FROM guild_config WHERE guild_id = ?",
-                (guild_id,),
-            )
-            cfg = cursor.fetchone()
+            with get_db() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT * FROM parties WHERE party_id = ?", (winning_party_id,)
+                )
+                party = cursor.fetchone()
+                cursor.execute(
+                    "SELECT paid_channel_id, bids_channel_id FROM guild_config WHERE guild_id = ?",
+                    (guild_id,),
+                )
+                cfg = cursor.fetchone()
 
-        if party and cfg and cfg["paid_channel_id"]:
-            ads_channel = guild.get_channel(cfg["paid_channel_id"])
-            bids_channel = guild.get_channel(cfg["bids_channel_id"])
-            party_role = (
-                guild.get_role(int(party["role_id"])) if party["role_id"] else None
-            )
-
-            if bids_channel:
-                await bids_channel.send(
-                    f"🏆 **BIDDING WAR CONCLUDED!**\n**{party['name']}** won the bid with **${winning_bid:.2f}**! Advertising channel locked for 5 minutes."
+            if party and cfg and cfg["paid_channel_id"]:
+                ads_channel = guild.get_channel(cfg["paid_channel_id"])
+                bids_channel = guild.get_channel(cfg["bids_channel_id"])
+                party_role = (
+                    guild.get_role(int(party["role_id"])) if party["role_id"] else None
                 )
 
-            if ads_channel and party_role:
-                await ads_channel.set_permissions(
-                    guild.default_role, send_messages=False, view_channel=True
-                )
-                await ads_channel.set_permissions(
-                    party_role, send_messages=True, view_channel=True
-                )
-                await ads_channel.send(
-                    f"🔒 Channel reserved for **{party['name']}** ({party_role.mention}) for the next 5 minutes!"
-                )
-
-                async def reset_channel():
-                    await asyncio.sleep(300)
-                    await ads_channel.set_permissions(
-                        party_role, overwrite=None
+                if bids_channel:
+                    await bids_channel.send(
+                        f"🏆 **BIDDING WAR CONCLUDED!**\n**{party['name']}** won the bid with **${winning_bid:.2f}**! Advertising channel locked for 5 minutes."
                     )
+
+                if ads_channel and party_role:
                     await ads_channel.set_permissions(
                         guild.default_role, send_messages=False, view_channel=True
                     )
+                    await ads_channel.set_permissions(
+                        party_role, send_messages=True, view_channel=True
+                    )
                     await ads_channel.send(
-                        "🔓 Paid channel reservation has expired."
+                        f"🔒 Channel reserved for **{party['name']}** ({party_role.mention}) for the next 5 minutes!"
                     )
 
-                self.bot.loop.create_task(reset_channel())
+                    async def reset_channel():
+                        await asyncio.sleep(300)
+                        await ads_channel.set_permissions(
+                            party_role, overwrite=None
+                        )
+                        await ads_channel.set_permissions(
+                            guild.default_role, send_messages=False, view_channel=True
+                        )
+                        await ads_channel.send(
+                            "🔓 Paid channel reservation has expired."
+                        )
 
-        self.bot.ACTIVE_BIDS.pop(guild_id, None)
+                    self.bot.loop.create_task(reset_channel())
+
+            self.bot.ACTIVE_BIDS.pop(guild_id, None)
 
     @app_commands.command(
         name="pay",
@@ -419,170 +421,171 @@ class EconomyCog(commands.Cog):
     @safety_wrapper("financial")
     @financial_safety(required_balance=False)
     async def party_bid(
-        self,
-        interaction: discord.Interaction,
-        party_id: str,
-        bid_amount: float = 0.0,
-    ):
-        await interaction.response.defer(ephemeral=True)
-        
-        # Safety: Validate party_id
-        valid, msg = InputValidator.validate_party_id(party_id)
-        if not valid:
-            await interaction.followup.send(f"❌ {msg}", ephemeral=True)
-            return
-        
-        # Zero selects the default opening bid; negative and non-finite bids are invalid.
-        valid, msg = InputValidator.validate_amount(bid_amount, allow_zero=True)
-        if not valid:
-            await interaction.followup.send(
-                SmartErrorMessages.invalid_amount(bid_amount),
-                ephemeral=True
-            )
-            return
-        
-        guild_id = interaction.guild_id
-        clean_party_id = party_id.strip().lower()
-
-        managed = get_user_managed_parties(interaction.user)
-        party = next(
-            (p for p in managed if p["party_id"] == clean_party_id), None
-        )
-
-        if not party:
-            await interaction.followup.send(
-                f"❌ You do not manage party `{clean_party_id}`.",
-                ephemeral=True
-            )
-            return
-
-        with get_db() as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT MAX(treasury) as max_val FROM parties")
-            max_treasury = cursor.fetchone()["max_val"] or 50.0
-            cursor.execute(
-                "SELECT bids_channel_id FROM guild_config WHERE guild_id = ?",
-                (guild_id,),
-            )
-            bids_channel_id = cursor.fetchone()["bids_channel_id"]
-
-        min_start_bid = max_treasury / 6.0
-        current_bid = self.bot.ACTIVE_BIDS.get(guild_id)
-
-        if not current_bid:
-            offer = max(bid_amount, min_start_bid)
-        else:
-            if bid_amount <= current_bid["amount"]:
+        async with self._bid_lock:
+            self,
+            interaction: discord.Interaction,
+            party_id: str,
+            bid_amount: float = 0.0,
+        ):
+            await interaction.response.defer(ephemeral=True)
+            
+            # Safety: Validate party_id
+            valid, msg = InputValidator.validate_party_id(party_id)
+            if not valid:
+                await interaction.followup.send(f"❌ {msg}", ephemeral=True)
+                return
+            
+            # Zero selects the default opening bid; negative and non-finite bids are invalid.
+            valid, msg = InputValidator.validate_amount(bid_amount, allow_zero=True)
+            if not valid:
                 await interaction.followup.send(
-                    f"❌ Counter-bid must be higher than current highest bid of **${current_bid['amount']:.2f}**.",
+                    SmartErrorMessages.invalid_amount(bid_amount),
                     ephemeral=True
                 )
                 return
-            offer = bid_amount
+            
+            guild_id = interaction.guild_id
+            clean_party_id = party_id.strip().lower()
 
-        available_treasury = party["treasury"]
-        if current_bid and current_bid["party_id"] == clean_party_id:
-            available_treasury += current_bid["amount"]
-
-        if available_treasury < offer:
-            await interaction.followup.send(
-                SmartErrorMessages.insufficient_treasury(
-                    available_treasury,
-                    offer,
-                    party["name"]
-                ),
-                ephemeral=True
+            managed = get_user_managed_parties(interaction.user)
+            party = next(
+                (p for p in managed if p["party_id"] == clean_party_id), None
             )
-            return
 
-        with get_db() as conn:
-            cursor = conn.cursor()
-            cursor.execute("BEGIN IMMEDIATE")
+            if not party:
+                await interaction.followup.send(
+                    f"❌ You do not manage party `{clean_party_id}`.",
+                    ephemeral=True
+                )
+                return
 
-            # Refund the previous bidder before charging the new high bid.
-            if current_bid:
+            with get_db() as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT MAX(treasury) as max_val FROM parties")
+                max_treasury = cursor.fetchone()["max_val"] or 50.0
                 cursor.execute(
-                    "UPDATE parties SET treasury = treasury + ? WHERE party_id = ?",
-                    (current_bid["amount"], current_bid["party_id"]),
+                    "SELECT bids_channel_id FROM guild_config WHERE guild_id = ?",
+                    (guild_id,),
+                )
+                bids_channel_id = cursor.fetchone()["bids_channel_id"]
+
+            min_start_bid = max_treasury / 6.0
+            current_bid = self.bot.ACTIVE_BIDS.get(guild_id)
+
+            if not current_bid:
+                offer = max(bid_amount, min_start_bid)
+            else:
+                if bid_amount <= current_bid["amount"]:
+                    await interaction.followup.send(
+                        f"❌ Counter-bid must be higher than current highest bid of **${current_bid['amount']:.2f}**.",
+                        ephemeral=True
+                    )
+                    return
+                offer = bid_amount
+
+            available_treasury = party["treasury"]
+            if current_bid and current_bid["party_id"] == clean_party_id:
+                available_treasury += current_bid["amount"]
+
+            if available_treasury < offer:
+                await interaction.followup.send(
+                    SmartErrorMessages.insufficient_treasury(
+                        available_treasury,
+                        offer,
+                        party["name"]
+                    ),
+                    ephemeral=True
+                )
+                return
+
+            with get_db() as conn:
+                cursor = conn.cursor()
+                cursor.execute("BEGIN IMMEDIATE")
+
+                # Refund the previous bidder before charging the new high bid.
+                if current_bid:
+                    cursor.execute(
+                        "UPDATE parties SET treasury = treasury + ? WHERE party_id = ?",
+                        (current_bid["amount"], current_bid["party_id"]),
+                    )
+                    if cursor.rowcount != 1:
+                        conn.rollback()
+                        await interaction.followup.send(
+                            "❌ The previous bid could not be settled. Please retry.",
+                            ephemeral=True,
+                        )
+                        return
+                    if current_bid.get("user_id"):
+                        cursor.execute(
+                            """
+                            INSERT INTO transaction_log
+                            (user_id, transaction_type, amount, description, party_id)
+                            VALUES (?, 'party_bid_refund', ?, ?, ?)
+                            """,
+                            (
+                                current_bid["user_id"],
+                                current_bid["amount"],
+                                "Previous bid refunded after being outbid",
+                                current_bid["party_id"],
+                            ),
+                        )
+
+                cursor.execute(
+                    "UPDATE parties SET treasury = treasury - ? WHERE party_id = ? AND treasury >= ?",
+                    (offer, clean_party_id, offer),
                 )
                 if cursor.rowcount != 1:
                     conn.rollback()
                     await interaction.followup.send(
-                        "❌ The previous bid could not be settled. Please retry.",
+                        "❌ The party treasury changed and no longer has enough funds for this bid.",
                         ephemeral=True,
                     )
                     return
-                if current_bid.get("user_id"):
-                    cursor.execute(
-                        """
-                        INSERT INTO transaction_log
-                        (user_id, transaction_type, amount, description, party_id)
-                        VALUES (?, 'party_bid_refund', ?, ?, ?)
-                        """,
-                        (
-                            current_bid["user_id"],
-                            current_bid["amount"],
-                            "Previous bid refunded after being outbid",
-                            current_bid["party_id"],
-                        ),
+
+                # Log transaction
+                cursor.execute(
+                    """
+                    INSERT INTO transaction_log (user_id, transaction_type, amount, description, party_id)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (interaction.user.id, "party_bid", -offer, f"Bid for {party['name']}", clean_party_id)
+                )
+                conn.commit()
+
+            if current_bid and current_bid.get("task"):
+                current_bid["task"].cancel()
+
+            async def timer_task():
+                await asyncio.sleep(60)
+                await self.conclude_bidding_war(guild_id)
+
+            task = self.bot.loop.create_task(timer_task())
+            self.bot.ACTIVE_BIDS[guild_id] = {
+                "party_id": clean_party_id,
+                "user_id": interaction.user.id,
+                "amount": offer,
+                "task": task,
+            }
+
+            bids_channel = (
+                interaction.guild.get_channel(bids_channel_id)
+                if bids_channel_id
+                else None
+            )
+            if bids_channel:
+                if current_bid:
+                    await bids_channel.send(
+                        f"⚔️ **COUNTER BID!** **{party['name']}** raised the bid to **${offer:.2f}**! Counter-bid timer reset to 1 minute!"
+                    )
+                else:
+                    await bids_channel.send(
+                        f"📢 **NEW BID!** **{party['name']}** placed a starting bid of **${offer:.2f}** for the paid channel! 1 minute remaining for counter-offers!"
                     )
 
-            cursor.execute(
-                "UPDATE parties SET treasury = treasury - ? WHERE party_id = ? AND treasury >= ?",
-                (offer, clean_party_id, offer),
+            await interaction.followup.send(
+                f"✅ Placed bid of **${offer:.2f}** for **{party['name']}**.",
+                ephemeral=True
             )
-            if cursor.rowcount != 1:
-                conn.rollback()
-                await interaction.followup.send(
-                    "❌ The party treasury changed and no longer has enough funds for this bid.",
-                    ephemeral=True,
-                )
-                return
-
-            # Log transaction
-            cursor.execute(
-                """
-                INSERT INTO transaction_log (user_id, transaction_type, amount, description, party_id)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (interaction.user.id, "party_bid", -offer, f"Bid for {party['name']}", clean_party_id)
-            )
-            conn.commit()
-
-        if current_bid and current_bid.get("task"):
-            current_bid["task"].cancel()
-
-        async def timer_task():
-            await asyncio.sleep(60)
-            await self.conclude_bidding_war(guild_id)
-
-        task = self.bot.loop.create_task(timer_task())
-        self.bot.ACTIVE_BIDS[guild_id] = {
-            "party_id": clean_party_id,
-            "user_id": interaction.user.id,
-            "amount": offer,
-            "task": task,
-        }
-
-        bids_channel = (
-            interaction.guild.get_channel(bids_channel_id)
-            if bids_channel_id
-            else None
-        )
-        if bids_channel:
-            if current_bid:
-                await bids_channel.send(
-                    f"⚔️ **COUNTER BID!** **{party['name']}** raised the bid to **${offer:.2f}**! Counter-bid timer reset to 1 minute!"
-                )
-            else:
-                await bids_channel.send(
-                    f"📢 **NEW BID!** **{party['name']}** placed a starting bid of **${offer:.2f}** for the paid channel! 1 minute remaining for counter-offers!"
-                )
-
-        await interaction.followup.send(
-            f"✅ Placed bid of **${offer:.2f}** for **{party['name']}**.",
-            ephemeral=True
-        )
 
     @app_commands.command(
         name="paid_message",
