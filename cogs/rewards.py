@@ -177,7 +177,8 @@ class RewardsCog(commands.Cog):
         
         with get_db() as conn:
             cursor = conn.cursor()
-            
+            cursor.execute("BEGIN IMMEDIATE")
+
             cursor.execute(
                 f"SELECT {column_name} FROM users WHERE user_id = ?",
                 (interaction.user.id,)
