@@ -99,8 +99,11 @@ source venv/bin/activate  # On Windows: venv\Scripts\activate
 # 3. Install dependencies
 pip install -r requirements.txt
 
-# 4. Create .env file
-echo "DISCORD_TOKEN=YOUR_BOT_TOKEN_HERE" > .env
+# 4. Create your environment file
+cp .env.example .env
+# Edit .env and set DISCORD_TOKEN.
+# Optionally set GUILD_ID for instant command sync to one server.
+# Leave GUILD_ID empty to sync commands globally.
 
 # 5. Run the bot
 python main.py
