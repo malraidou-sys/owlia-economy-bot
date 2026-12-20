@@ -1096,17 +1096,17 @@ async def execute_trade(
     if buyer_log_amount != 0:
         cursor.execute(
             """
-            INSERT INTO transaction_log (user_id, transaction_type, amount, description, party_id)
-            VALUES (?, 'market_trade', ?, ?, ?)
+            INSERT INTO transaction_log (user_id, transaction_type, amount, amount_exact, description, party_id)
+            VALUES (?, 'market_trade', 0, ?, ?, ?)
             """,
-            (buyer_id, buyer_log_amount, f"Market order #{order_id} settlement", party_id),
+            (buyer_id, format(Decimal(str(buyer_log_amount)), "f"), f"Market order #{order_id} settlement", party_id),
         )
     cursor.execute(
         """
-        INSERT INTO transaction_log (user_id, transaction_type, amount, description, party_id)
-        VALUES (?, 'market_trade', ?, ?, ?)
+        INSERT INTO transaction_log (user_id, transaction_type, amount, amount_exact, description, party_id)
+        VALUES (?, 'market_trade', 0, ?, ?, ?)
         """,
-        (seller_id, total_cost, f"Sold {shares:.2f} shares from order #{order_id}", party_id),
+        (seller_id, format(Decimal(str(total_cost)), "f"), f"Sold {shares:.2f} shares from order #{order_id}", party_id),
     )
 
 
