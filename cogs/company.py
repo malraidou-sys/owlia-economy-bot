@@ -1146,7 +1146,8 @@ class CompanyCog(commands.Cog):
                     await interaction.followup.send("❌ Only admins can delete a corporation.")
                     return
 
-            # Execute deletion
+            # Delete dependent loan rows before the referenced company row.
+            cursor.execute("DELETE FROM loan_requests WHERE company_id = ?", (clean_id,))
             cursor.execute("DELETE FROM parties WHERE party_id = ?", (clean_id,))
             cursor.execute("DELETE FROM shares WHERE party_id = ?", (clean_id,))
             cursor.execute("DELETE FROM market_orders WHERE party_id = ?", (clean_id,))
@@ -1155,7 +1156,6 @@ class CompanyCog(commands.Cog):
             cursor.execute("DELETE FROM company_investments WHERE company_id = ?", (clean_id,))
             cursor.execute("DELETE FROM company_paychecks WHERE company_id = ?", (clean_id,))
             cursor.execute("DELETE FROM company_votes WHERE company_id = ?", (clean_id,))
-            cursor.execute("DELETE FROM loan_requests WHERE company_id = ?", (clean_id,))
             conn.commit()
 
         await interaction.followup.send(f"🗑️ Company **{company['name']}** (`{clean_id}`) has been deleted.")
