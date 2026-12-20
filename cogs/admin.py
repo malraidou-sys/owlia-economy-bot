@@ -3,11 +3,12 @@ import sqlite3
 import discord
 from discord import app_commands
 from discord.ext import commands
-from database import get_db, delete_entity_data
+from database import get_db, delete_entity_data, get_wallet_balances, set_wallet_balances
 from views import SetupView
 from safety import safety_wrapper, financial_safety, InputValidator, SAFETY_CONFIG
 from utils.errors import SmartErrorMessages
 import datetime
+from money import MoneyError, format_money, parse_money
 
 
 class AdminCog(commands.Cog):
@@ -492,179 +493,22 @@ class AdminCog(commands.Cog):
 
     @app_commands.command(
         name="add_balance",
-        description="💵 Manually adds money to a user's balance.",
-    )
-    @app_commands.default_permissions(administrator=True)
-    @safety_wrapper("admin")
-    @financial_safety(required_balance=False)
-    async def add_balance(
-        self, interaction: discord.Interaction, target: discord.User, amount: float
-    ):
-        # Safety: Validate amount
-        valid, msg = InputValidator.validate_amount(amount, allow_zero=False)
-        if not valid:
-            await interaction.response.send_message(
-                SmartErrorMessages.invalid_amount(amount),
-                ephemeral=True
-            )
-            return
-        
-        with get_db() as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                """
-                INSERT INTO users (user_id, balance, message_count, premium_credits) VALUES (?, ?, 0, 0)
-                ON CONFLICT(user_id) DO UPDATE SET balance = balance + ?
-            """,
-                (target.id, amount, amount),
-            )
-            
-            # Log transaction
-            cursor.execute(
-                """
-                INSERT INTO transaction_log (user_id, transaction_type, amount, description, party_id)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (target.id, "admin_add_balance", amount, "Admin added balance", None)
-            )
-            
-            # Log admin action
-            cursor.execute(
-                """
-                INSERT INTO transaction_log (user_id, transaction_type, amount, description, party_id)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (interaction.user.id, "admin_action", 0, f"Added ${amount:.2f} to {target.display_name}", None)
-            )
-            conn.commit()
-        
-        embed = discord.Embed(
-            title="✅ Balance Added",
-            color=discord.Color.green(),
-            timestamp=datetime.datetime.now()
-        )
-        embed.add_field(name="User", value=target.mention, inline=True)
-        embed.add_field(name="Amount Added", value=f"**${amount:.2f}**", inline=True)
-        embed.set_footer(
-            text=f"Added by {interaction.user.display_name}",
-            icon_url=interaction.user.avatar.url if interaction.user.avatar else None
-        )
-        
-        await interaction.response.send_message(embed=embed, ephemeral=True)
-
-    @app_commands.command(
-        name="remove_balance",
-        description="💸 Manually removes money from a user's balance.",
-    )
-    @app_commands.default_permissions(administrator=True)
-    @safety_wrapper("admin")
-    @financial_safety(required_balance=False)
-    async def remove_balance(
-        self, interaction: discord.Interaction, target: discord.User, amount: float
-    ):
-        """Remove money from a user's balance (cannot go below 0)."""
-        # Safety: Validate amount
-        valid, msg = InputValidator.validate_amount(amount, allow_zero=False)
-        if not valid:
-            await interaction.response.send_message(
-                SmartErrorMessages.invalid_amount(amount),
-                ephemeral=True
-            )
-            return
-        
-        with get_db() as conn:
-            cursor = conn.cursor()
-            cursor.execute("BEGIN IMMEDIATE")
-
-            # Check current balance
-            cursor.execute(
-                "SELECT balance FROM users WHERE user_id = ?",
-                (target.id,)
-            )
-            row = cursor.fetchone()
-            current_balance = row["balance"] if row else 0.0
-            
-            if current_balance <= 0:
-                conn.rollback()
-                await interaction.response.send_message(
-                    f"ℹ️ {target.mention} already has **${current_balance:.2f}** (nothing to remove).",
-                    ephemeral=True
-                )
-                return
-            
-            # Determine actual amount to remove (can't go below 0)
-            remove_amount = min(amount, current_balance)
-            new_balance = current_balance - remove_amount
-            
-            # Update the balance
-            cursor.execute(
-                """
-                INSERT INTO users (user_id, balance, message_count, premium_credits) VALUES (?, 0, 0, 0)
-                ON CONFLICT(user_id) DO UPDATE SET balance = balance - ?
-                """,
-                (target.id, remove_amount)
-            )
-            
-            # Log the removal
-            cursor.execute(
-                """
-                INSERT INTO transaction_log (user_id, transaction_type, amount, description, party_id)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (target.id, "admin_remove_balance", -remove_amount, f"Admin removed balance (${remove_amount:.2f})", None)
-            )
-            
-            # Log admin action
-            cursor.execute(
-                """
-                INSERT INTO transaction_log (user_id, transaction_type, amount, description, party_id)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (interaction.user.id, "admin_action", 0, f"Removed ${remove_amount:.2f} from {target.display_name}", None)
-            )
-            conn.commit()
-        
-        embed = discord.Embed(
-            title="✅ Balance Removed",
-            color=discord.Color.orange(),
-            timestamp=datetime.datetime.now()
-        )
-        embed.add_field(name="User", value=target.mention, inline=True)
-        embed.add_field(name="Amount Removed", value=f"**${remove_amount:.2f}**", inline=True)
-        embed.add_field(name="New Balance", value=f"**${new_balance:.2f}**", inline=True)
-        
-        if amount > current_balance:
-            embed.add_field(
-                name="⚠️ Note",
-                value=f"Attempted to remove ${amount:.2f}, but balance was only ${current_balance:.2f}. Removed ${remove_amount:.2f}.",
-                inline=False
-            )
-        
-        embed.set_footer(
-            text=f"Removed by {interaction.user.display_name}",
-            icon_url=interaction.user.avatar.url if interaction.user.avatar else None
-        )
-        
-        await interaction.response.send_message(embed=embed, ephemeral=True)
-
-    @app_commands.command(
-        name="set_balance",
-        description="Set a user's wallet balance (Admin only).",
+        description="Add exact money to a user's wallet (Admin only).",
     )
     @app_commands.describe(
-        target="The user whose balance will be changed",
-        amount="The new balance (zero is allowed)",
+        target="The user whose wallet will receive money",
+        amount="Amount such as 250, 1.5M, 3T, or 2NO",
     )
     @app_commands.default_permissions(administrator=True)
     @safety_wrapper("admin")
-    @financial_safety(required_balance=False)
-    async def set_balance(
-        self, interaction: discord.Interaction, target: discord.User, amount: float
+    async def add_balance(
+        self, interaction: discord.Interaction, target: discord.User, amount: str
     ):
-        valid, msg = InputValidator.validate_amount(amount, allow_zero=True)
-        if not valid:
+        try:
+            amount = parse_money(amount, allow_zero=False)
+        except MoneyError:
             await interaction.response.send_message(
-                SmartErrorMessages.invalid_amount(amount),
+                "❌ Invalid amount. Use values like `250`, `1.5M`, `3T`, or `2NO`.",
                 ephemeral=True,
             )
             return
@@ -672,44 +516,147 @@ class AdminCog(commands.Cog):
         with get_db() as conn:
             cursor = conn.cursor()
             cursor.execute("BEGIN IMMEDIATE")
-            cursor.execute(
-                "SELECT balance FROM users WHERE user_id = ?",
-                (target.id,),
-            )
-            row = cursor.fetchone()
-            old_balance = row["balance"] if row else 0.0
-            difference = amount - old_balance
-
+            wallet, savings = get_wallet_balances(cursor, target.id)
+            set_wallet_balances(cursor, target.id, wallet=wallet + amount)
             cursor.execute(
                 """
-                INSERT INTO users (user_id, balance, message_count, premium_credits)
-                VALUES (?, ?, 0, 0)
-                ON CONFLICT(user_id) DO UPDATE SET balance = excluded.balance
+                INSERT INTO transaction_log
+                (user_id, transaction_type, amount, amount_exact, description, party_id)
+                VALUES (?, 'admin_add_balance', 0, ?, 'Admin added balance', NULL)
                 """,
-                (target.id, amount),
+                (target.id, format(amount, "f")),
             )
             cursor.execute(
                 """
-                INSERT INTO transaction_log (user_id, transaction_type, amount, description, party_id)
-                VALUES (?, 'admin_set_balance', ?, ?, NULL)
+                INSERT INTO transaction_log
+                (user_id, transaction_type, amount, description, party_id)
+                VALUES (?, 'admin_action', 0, ?, NULL)
+                """,
+                (interaction.user.id, f"Added {format_money(amount)} to {target.display_name}"),
+            )
+
+        embed = discord.Embed(
+            title="Balance Added",
+            color=discord.Color.green(),
+            timestamp=datetime.datetime.now(),
+        )
+        embed.add_field(name="User", value=target.mention, inline=True)
+        embed.add_field(name="Amount Added", value=format_money(amount), inline=True)
+        embed.add_field(name="New Wallet Balance", value=format_money(wallet + amount), inline=True)
+        embed.set_footer(text=f"Added by {interaction.user.display_name}")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @app_commands.command(
+        name="remove_balance",
+        description="Remove exact money from a user's wallet (Admin only).",
+    )
+    @app_commands.describe(
+        target="The user whose wallet will be debited",
+        amount="Amount such as 250, 1.5M, 3T, or 2NO",
+    )
+    @app_commands.default_permissions(administrator=True)
+    @safety_wrapper("admin")
+    async def remove_balance(
+        self, interaction: discord.Interaction, target: discord.User, amount: str
+    ):
+        try:
+            requested = parse_money(amount, allow_zero=False)
+        except MoneyError:
+            await interaction.response.send_message(
+                "❌ Invalid amount. Use values like `250`, `1.5M`, `3T`, or `2NO`.",
+                ephemeral=True,
+            )
+            return
+
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE")
+            wallet, savings = get_wallet_balances(cursor, target.id)
+            removed = min(requested, wallet)
+            new_wallet = wallet - removed
+            set_wallet_balances(cursor, target.id, wallet=new_wallet)
+            cursor.execute(
+                """
+                INSERT INTO transaction_log
+                (user_id, transaction_type, amount, amount_exact, description, party_id)
+                VALUES (?, 'admin_remove_balance', 0, ?, ?, NULL)
+                """,
+                (target.id, "-" + format(removed, "f"), f"Admin removed {format_money(removed)}"),
+            )
+            cursor.execute(
+                """
+                INSERT INTO transaction_log
+                (user_id, transaction_type, amount, description, party_id)
+                VALUES (?, 'admin_action', 0, ?, NULL)
+                """,
+                (interaction.user.id, f"Removed {format_money(removed)} from {target.display_name}"),
+            )
+
+        embed = discord.Embed(
+            title="Balance Removed",
+            color=discord.Color.orange(),
+            timestamp=datetime.datetime.now(),
+        )
+        embed.add_field(name="User", value=target.mention, inline=True)
+        embed.add_field(name="Amount Removed", value=format_money(removed), inline=True)
+        embed.add_field(name="New Wallet Balance", value=format_money(new_wallet), inline=True)
+        if requested > wallet:
+            embed.add_field(
+                name="Note",
+                value=f"Requested {format_money(requested)} but wallet held {format_money(wallet)}.",
+                inline=False,
+            )
+        embed.set_footer(text=f"Removed by {interaction.user.display_name}")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @app_commands.command(
+        name="set_balance",
+        description="Set a user's wallet balance (Admin only).",
+    )
+    @app_commands.describe(
+        target="The user whose wallet will be changed",
+        amount="New balance such as 250, 1.5M, 3T, or 2NO",
+    )
+    @app_commands.default_permissions(administrator=True)
+    @safety_wrapper("admin")
+    async def set_balance(
+        self, interaction: discord.Interaction, target: discord.User, amount: str
+    ):
+        try:
+            new_wallet = parse_money(amount)
+        except MoneyError:
+            await interaction.response.send_message(
+                "❌ Invalid amount. Use values like `0`, `250`, `1.5M`, or `2NO`.",
+                ephemeral=True,
+            )
+            return
+
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE")
+            old_wallet, savings = get_wallet_balances(cursor, target.id)
+            difference = new_wallet - old_wallet
+            set_wallet_balances(cursor, target.id, wallet=new_wallet)
+            cursor.execute(
+                """
+                INSERT INTO transaction_log
+                (user_id, transaction_type, amount, amount_exact, description, party_id)
+                VALUES (?, 'admin_set_balance', 0, ?, ?, NULL)
                 """,
                 (
                     target.id,
-                    difference,
-                    f"Admin set balance from ${old_balance:.2f} to ${amount:.2f}",
+                    format(difference, "f"),
+                    f"Admin set wallet from {format_money(old_wallet)} to {format_money(new_wallet)}",
                 ),
             )
             cursor.execute(
                 """
-                INSERT INTO transaction_log (user_id, transaction_type, amount, description, party_id)
+                INSERT INTO transaction_log
+                (user_id, transaction_type, amount, description, party_id)
                 VALUES (?, 'admin_action', 0, ?, NULL)
                 """,
-                (
-                    interaction.user.id,
-                    f"Set {target.display_name}'s balance to ${amount:.2f}",
-                ),
+                (interaction.user.id, f"Set {target.display_name}'s wallet to {format_money(new_wallet)}"),
             )
-            conn.commit()
 
         embed = discord.Embed(
             title="Balance Updated",
@@ -717,8 +664,8 @@ class AdminCog(commands.Cog):
             timestamp=datetime.datetime.now(),
         )
         embed.add_field(name="User", value=target.mention, inline=True)
-        embed.add_field(name="Previous Balance", value=f"${old_balance:.2f}", inline=True)
-        embed.add_field(name="New Balance", value=f"${amount:.2f}", inline=True)
+        embed.add_field(name="Previous Balance", value=format_money(old_wallet), inline=True)
+        embed.add_field(name="New Balance", value=format_money(new_wallet), inline=True)
         embed.set_footer(text=f"Changed by {interaction.user.display_name}")
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
