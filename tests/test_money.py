@@ -57,6 +57,7 @@ def test_money_arithmetic_is_exact():
 def test_money_format_uses_suffixes_without_float_conversion():
     assert format_money("1500000") == "$1.5M"
     assert format_money("2500000000000000000000000000000") == "$2.5NO"
+    assert format_money("1 10^1000") == "$1e1000"
 
 
 @pytest.mark.parametrize("raw", ["", "abc", "NaN", "Infinity", "-1", "1XYZ", "1 10^10001"])
