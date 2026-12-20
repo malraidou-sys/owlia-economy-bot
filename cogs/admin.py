@@ -8,7 +8,7 @@ from views import SetupView
 from safety import safety_wrapper, financial_safety, InputValidator, SAFETY_CONFIG
 from utils.errors import SmartErrorMessages
 import datetime
-from money import MoneyError, format_money, parse_money
+from money import MoneyError, add_money, format_money, parse_money, signed_difference, subtract_money
 
 
 class AdminCog(commands.Cog):
@@ -517,7 +517,7 @@ class AdminCog(commands.Cog):
             cursor = conn.cursor()
             cursor.execute("BEGIN IMMEDIATE")
             wallet, savings = get_wallet_balances(cursor, target.id)
-            set_wallet_balances(cursor, target.id, wallet=wallet + amount)
+            set_wallet_balances(cursor, target.id, wallet=add_money(wallet, amount))
             cursor.execute(
                 """
                 INSERT INTO transaction_log
@@ -573,7 +573,7 @@ class AdminCog(commands.Cog):
             cursor.execute("BEGIN IMMEDIATE")
             wallet, savings = get_wallet_balances(cursor, target.id)
             removed = min(requested, wallet)
-            new_wallet = wallet - removed
+            new_wallet = subtract_money(wallet, removed)
             set_wallet_balances(cursor, target.id, wallet=new_wallet)
             cursor.execute(
                 """
@@ -635,7 +635,7 @@ class AdminCog(commands.Cog):
             cursor = conn.cursor()
             cursor.execute("BEGIN IMMEDIATE")
             old_wallet, savings = get_wallet_balances(cursor, target.id)
-            difference = new_wallet - old_wallet
+            difference = signed_difference(new_wallet, old_wallet)
             set_wallet_balances(cursor, target.id, wallet=new_wallet)
             cursor.execute(
                 """
