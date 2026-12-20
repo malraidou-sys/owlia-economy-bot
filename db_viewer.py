@@ -10,8 +10,11 @@ import sqlite3
 import datetime
 import asyncio
 from aiohttp import web
+from dotenv import load_dotenv
 from typing import Dict, List, Any
 import os
+
+load_dotenv()
 
 DB_NAME = "server_economy.db"
 API_PORT = int(os.getenv("DASHBOARD_PORT", "5900"))
