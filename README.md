@@ -134,6 +134,12 @@ docker run -d --name owlia-bot -v $(pwd)/data:/app/data owlia-bot
 
 ---
 
+## Exact money and savings
+
+Wallet and savings balances use arbitrary-precision decimal text storage. Wallet commands accept plain numbers and the suffixes `K`, `M`, `B`, `T`, `QI`, `QA`, `SX`, `SP`, `OC`, and `NO`. Scientific-style inputs such as `1 10^1000` are supported up to exponent 10,000.
+
+The `/deposit` and `/withdraw` commands accept a number, `all`, `half`, or `quarter` (also `كامل`, `نص`, and `ربع`). Existing SQLite balances are copied into the exact wallet table on migration; legacy balance updates are mirrored as exact deltas where possible.
+
 ## 📋 Command Reference
 
 ### 📈 Market Commands
@@ -158,7 +164,10 @@ docker run -d --name owlia-bot -v $(pwd)/data:/app/data owlia-bot
 
 | Command | Description | Example |
 |---------|-------------|---------|
-| `/pay` | Send money to another user | `/pay target:@user amount:5.00` |
+| `/account` | View wallet and savings balances | `/account` |
+| `/pay` | Send money to another user | `/pay target:@user amount:5M` |
+| `/deposit` | Move wallet funds into savings | `/deposit amount:half` |
+| `/withdraw` | Move savings funds into your wallet | `/withdraw amount:all` |
 | `/messages` | Check your message stats | `/messages` |
 | `/treasury` | View entity treasury | `/treasury` |
 | `/treasury_spend` | Spend from entity treasury | `/treasury_spend party_id:mycorp target:@user amount:10` |
@@ -181,9 +190,9 @@ docker run -d --name owlia-bot -v $(pwd)/data:/app/data owlia-bot
 | `/setup` | Complete market setup | `/setup designated_channels:#general,#chat paid_channel:#ads` |
 | `/register_party` | Create a political party | `/register_party party_id:democrats name:Democrats role:@Democrat` |
 | `/manage_party` | Manage party properties | `/manage_party party_id:democrats action:edit_name new_name:"New Name"` |
-| `/add_balance` | Add money to a user | `/add_balance target:@user amount:100` |
+| `/add_balance` | Add money to a user's wallet | `/add_balance target:@user amount:1.5M` |
 | `/remove_balance` | Remove money from a user | `/remove_balance target:@user amount:100` |
-| `/set_balance` | Set a user's wallet balance | `/set_balance target:@user amount:100` |
+| `/set_balance` | Set a user's wallet balance | `/set_balance target:@user amount:2NO` |
 | `/safety_status` | View safety system status | `/safety_status` |
 | `/suspend_user` | Suspend a user | `/suspend_user user:@user reason:"Spam" duration_hours:24` |
 
