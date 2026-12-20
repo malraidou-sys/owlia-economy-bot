@@ -1,4 +1,4 @@
-from decimal import Decimal
+from decimal import Decimal, localcontext
 
 import pytest
 
@@ -33,7 +33,9 @@ def test_parse_money_suffixes_and_exponents(raw, expected):
 
 def test_huge_money_keeps_all_input_digits():
     raw = "123456789012345678901234567890123456789.123456789 10^1000"
-    expected = Decimal("123456789012345678901234567890123456789.123456789") * (Decimal(10) ** 1000)
+    with localcontext() as ctx:
+        ctx.prec = 1200
+        expected = Decimal("123456789012345678901234567890123456789.123456789") * (Decimal(10) ** 1000)
     assert parse_money(raw) == expected
     assert money_from_db(money_to_db(expected)) == expected
 
