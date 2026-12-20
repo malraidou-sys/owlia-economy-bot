@@ -5,8 +5,11 @@ DB_NAME = "server_economy.db"
 
 
 def get_db():
-    conn = sqlite3.connect(DB_NAME, timeout=10.0)
+    conn = sqlite3.connect(DB_NAME, timeout=30.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 30000")
+    conn.execute("PRAGMA journal_mode = WAL")
     return conn
 
 
@@ -794,130 +797,159 @@ async def execute_trade(
     order_id,
     acceptance_id: int = None,
 ):
-    """Execute a trade, optionally from an acceptance."""
-    total_cost = trade_price * shares
+    """Execute one market fill with guarded balance/share updates.
 
-    # 1. Fetch entity metrics
+    Raises ValueError when the order, acceptance, buyer funds, or seller shares
+    are no longer valid. The caller owns the connection and must commit.
+    """
+    import math
+
+    try:
+        shares = float(shares)
+        trade_price = float(trade_price)
+    except (TypeError, ValueError):
+        raise ValueError("Invalid trade amount.")
+
+    if not math.isfinite(shares) or not math.isfinite(trade_price) or shares <= 0 or trade_price <= 0:
+        raise ValueError("Trade shares and price must be positive finite numbers.")
+
+    order_type = str(order_type).upper()
+    if order_type not in ("BUY", "SELL"):
+        raise ValueError("Invalid order type.")
+
     cursor.execute(
-        "SELECT treasury, total_shares, is_company FROM parties WHERE party_id = ?",
+        "SELECT * FROM market_orders WHERE order_id = ? AND party_id = ? AND order_type = ?",
+        (order_id, party_id, order_type),
+    )
+    order = cursor.fetchone()
+    if not order:
+        raise ValueError("This market order is no longer active.")
+
+    if shares > float(order["shares_count"]) + 1e-9:
+        raise ValueError("The order no longer has enough shares remaining.")
+
+    cursor.execute(
+        "SELECT treasury, total_shares FROM parties WHERE party_id = ?",
         (party_id,),
     )
     party = cursor.fetchone()
+    if not party:
+        raise ValueError("The company or party no longer exists.")
 
-    standard_cost = (
-        (party["treasury"] / party["total_shares"])
-        if party and party["total_shares"] > 0
-        else 0.0
+    if acceptance_id is not None:
+        cursor.execute(
+            """
+            UPDATE market_acceptances
+            SET status = 'EXECUTED', executed_at = CURRENT_TIMESTAMP
+            WHERE acceptance_id = ? AND order_id = ? AND status = 'PENDING'
+            """,
+            (acceptance_id, order_id),
+        )
+        if cursor.rowcount != 1:
+            raise ValueError("This acceptance has already been processed.")
+
+    total_cost = shares * trade_price
+    original_cost = shares * float(order["price_per_share"])
+    standard_price = (
+        float(party["treasury"]) / float(party["total_shares"])
+        if party["total_shares"] > 0 else 0.0
     )
 
-    # 2. Transfer Funds & Shares Between Buyer/Seller
+    # A BUY order has already escrowed its original limit-price amount.
+    # A SELL order requires the accepting buyer to pay at execution time.
     if order_type == "SELL":
         cursor.execute(
-            "UPDATE users SET balance = balance - ? WHERE user_id = ?",
-            (total_cost, buyer_id),
+            "UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
+            (total_cost, buyer_id, total_cost),
         )
-        cursor.execute(
-            "UPDATE users SET balance = balance + ? WHERE user_id = ?",
-            (total_cost, seller_id),
-        )
-
-        cursor.execute(
-            "UPDATE shares SET shares_owned = shares_owned - ? WHERE user_id = ? AND party_id = ?",
-            (shares, seller_id, party_id),
-        )
-        cursor.execute(
-            """
-            INSERT INTO shares (user_id, party_id, shares_owned) VALUES (?, ?, ?)
-            ON CONFLICT(user_id, party_id) DO UPDATE SET shares_owned = shares_owned + ?
-        """,
-            (buyer_id, party_id, shares, shares),
-        )
-    else:  # "BUY" Order Execution
-        cursor.execute(
-            "SELECT price_per_share FROM market_orders WHERE order_id = ?",
-            (order_id,),
-        )
-        orig_order = cursor.fetchone()
-        orig_price = (
-            orig_order["price_per_share"] if orig_order else trade_price
-        )
-        orig_cost = orig_price * shares
-
-        cursor.execute(
-            "UPDATE users SET balance = balance + ? WHERE user_id = ?",
-            (total_cost, seller_id),
-        )
-
-        if orig_cost > total_cost:
-            refund = orig_cost - total_cost
+        if cursor.rowcount != 1:
+            raise ValueError("Buyer no longer has enough funds.")
+    else:
+        difference = original_cost - total_cost
+        if difference > 0:
             cursor.execute(
                 "UPDATE users SET balance = balance + ? WHERE user_id = ?",
-                (refund, buyer_id),
+                (difference, buyer_id),
             )
-        elif total_cost > orig_cost:
-            extra = total_cost - orig_cost
+        elif difference < 0:
+            extra = -difference
             cursor.execute(
-                "UPDATE users SET balance = balance - ? WHERE user_id = ?",
-                (extra, buyer_id),
+                "UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
+                (extra, buyer_id, extra),
             )
+            if cursor.rowcount != 1:
+                raise ValueError("Buyer no longer has enough funds to cover the counter price.")
 
-        cursor.execute(
-            "UPDATE shares SET shares_owned = shares_owned - ? WHERE user_id = ? AND party_id = ?",
-            (shares, seller_id, party_id),
-        )
-        cursor.execute(
-            """
-            INSERT INTO shares (user_id, party_id, shares_owned) VALUES (?, ?, ?)
-            ON CONFLICT(user_id, party_id) DO UPDATE SET shares_owned = shares_owned + ?
+    cursor.execute(
+        "UPDATE shares SET shares_owned = shares_owned - ? WHERE user_id = ? AND party_id = ? AND shares_owned >= ?",
+        (shares, seller_id, party_id, shares),
+    )
+    if cursor.rowcount != 1:
+        raise ValueError("Seller no longer owns enough shares.")
+
+    cursor.execute(
+        """
+        INSERT INTO shares (user_id, party_id, shares_owned)
+        VALUES (?, ?, ?)
+        ON CONFLICT(user_id, party_id)
+        DO UPDATE SET shares_owned = shares_owned + excluded.shares_owned
         """,
-            (buyer_id, party_id, shares, shares),
-        )
+        (buyer_id, party_id, shares),
+    )
+    cursor.execute(
+        "UPDATE users SET balance = balance + ? WHERE user_id = ?",
+        (total_cost, seller_id),
+    )
 
-    # 3. Apply Treasury shift based on price difference from standard cost
-    price_diff_per_share = trade_price - standard_cost
-    total_treasury_shift = price_diff_per_share * shares
-    
-    if total_treasury_shift != 0:
-        new_treasury = max(0.0, party["treasury"] + total_treasury_shift)
-        cursor.execute(
-            "UPDATE parties SET treasury = ? WHERE party_id = ?",
-            (new_treasury, party_id),
-        )
-    
-    # Track stock price in history
-    cursor.execute("SELECT treasury, total_shares FROM parties WHERE party_id = ?", (party_id,))
-    latest_p = cursor.fetchone()
-    new_price = latest_p["treasury"] / latest_p["total_shares"] if latest_p["total_shares"] > 0 else 0.0
+    treasury_shift = (trade_price - standard_price) * shares
+    new_treasury = max(0.0, float(party["treasury"]) + treasury_shift)
+    cursor.execute(
+        "UPDATE parties SET treasury = ? WHERE party_id = ?",
+        (new_treasury, party_id),
+    )
+
+    cursor.execute(
+        "SELECT treasury, total_shares FROM parties WHERE party_id = ?",
+        (party_id,),
+    )
+    latest = cursor.fetchone()
+    new_price = (
+        latest["treasury"] / latest["total_shares"]
+        if latest and latest["total_shares"] > 0 else 0.0
+    )
     cursor.execute(
         "INSERT INTO stock_history (party_id, price) VALUES (?, ?)",
         (party_id, new_price),
     )
 
-    # 4. Mark acceptance as executed if provided
-    if acceptance_id:
-        cursor.execute(
-            "UPDATE market_acceptances SET status = 'EXECUTED', executed_at = CURRENT_TIMESTAMP WHERE acceptance_id = ?",
-            (acceptance_id,)
-        )
-    
-    # 5. Check if order is fully filled, update status
-    remaining = get_order_remaining_shares(order_id)
-    if remaining <= 0.001:
+    remaining = max(0.0, float(order["shares_count"]) - shares)
+    if remaining <= 1e-9:
         cursor.execute(
             "UPDATE market_order_status SET status = 'FILLED', updated_at = CURRENT_TIMESTAMP WHERE order_id = ?",
-            (order_id,)
+            (order_id,),
         )
-        # Delete the order and its acceptances
         cursor.execute("DELETE FROM market_orders WHERE order_id = ?", (order_id,))
-        cursor.execute("DELETE FROM counter_offers WHERE order_id = ?", (order_id,))
-        cursor.execute("DELETE FROM market_acceptances WHERE order_id = ?", (order_id,))
     else:
-        # Update order shares count
         cursor.execute(
             "UPDATE market_orders SET shares_count = ? WHERE order_id = ?",
-            (remaining, order_id)
+            (remaining, order_id),
         )
         cursor.execute(
             "UPDATE market_order_status SET status = 'PARTIAL', updated_at = CURRENT_TIMESTAMP WHERE order_id = ?",
-            (order_id,)
+            (order_id,),
         )
+
+    cursor.execute(
+        """
+        INSERT INTO transaction_log (user_id, transaction_type, amount, description, party_id)
+        VALUES (?, 'market_trade', ?, ?, ?)
+        """,
+        (buyer_id, -total_cost, f"Bought {shares:.2f} shares from order #{order_id}", party_id),
+    )
+    cursor.execute(
+        """
+        INSERT INTO transaction_log (user_id, transaction_type, amount, description, party_id)
+        VALUES (?, 'market_trade', ?, ?, ?)
+        """,
+        (seller_id, total_cost, f"Sold {shares:.2f} shares from order #{order_id}", party_id),
+    )
