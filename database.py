@@ -119,10 +119,16 @@ def init_db():
                 company_id TEXT,
                 user_id INTEGER,
                 salary REAL DEFAULT 0.0,
+                last_paid_at TIMESTAMP,
                 PRIMARY KEY (company_id, user_id)
             )
         """
         )
+
+        cursor.execute("PRAGMA table_info(company_paychecks)")
+        paycheck_columns = [col["name"] for col in cursor.fetchall()]
+        if "last_paid_at" not in paycheck_columns:
+            cursor.execute("ALTER TABLE company_paychecks ADD COLUMN last_paid_at TIMESTAMP")
 
         cursor.execute(
             """
