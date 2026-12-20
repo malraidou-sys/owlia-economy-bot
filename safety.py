@@ -221,7 +221,7 @@ class InputValidator:
         if not math.isfinite(amount):
             return False, "Amount must be a finite number"
 
-        if amount < 0 and not allow_zero:
+        if amount < 0:
             return False, "Amount cannot be negative"
         
         if amount == 0 and not allow_zero:
