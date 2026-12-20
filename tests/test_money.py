@@ -100,3 +100,27 @@ def test_exact_wallet_keeps_large_values_and_syncs_legacy_deltas(tmp_path, monke
         conn.execute("UPDATE users SET balance = balance + 1 WHERE user_id = 77")
         updated = database.get_wallet_balances(conn.cursor(), 77)[0]
         assert updated == add_money(huge, "1")
+
+
+def test_wallet_savings_transfer_preserves_exact_total(tmp_path, monkeypatch):
+    import database
+
+    monkeypatch.setattr(database, "DB_NAME", str(tmp_path / "savings.sqlite3"))
+    database.init_db()
+    with database.get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "INSERT INTO users (user_id, balance, message_count, premium_credits) VALUES (88, 125.75, 0, 0)"
+        )
+        wallet, savings = database.get_wallet_balances(cursor, 88)
+        moved = parse_money("25.75")
+        database.set_wallet_balances(
+            cursor,
+            88,
+            wallet=subtract_money(wallet, moved),
+            savings=add_money(savings, moved),
+        )
+        next_wallet, next_savings = database.get_wallet_balances(cursor, 88)
+        assert next_wallet == Decimal("100")
+        assert next_savings == Decimal("25.75")
+        assert add_money(next_wallet, next_savings) == Decimal("125.75")
