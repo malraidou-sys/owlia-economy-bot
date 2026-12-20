@@ -660,51 +660,110 @@ class ConfirmAcceptanceModal(discord.ui.Modal, title="Express Interest in Offer"
             )
             return
         
-        # Check if user has enough funds/shares
+        # Revalidate the live order and available quantity under a write lock.
+        # Pending interests count against the remaining order quantity.
         with get_db() as conn:
             cursor = conn.cursor()
-            
-            if self.order["order_type"] == "SELL":
-                # Buyer needs funds
-                total_cost = shares * self.order["price_per_share"]
+            cursor.execute("BEGIN IMMEDIATE")
+            cursor.execute(
+                """
+                SELECT mo.*, COALESCE(mos.status, 'OPEN') AS order_status
+                FROM market_orders mo
+                LEFT JOIN market_order_status mos ON mos.order_id = mo.order_id
+                WHERE mo.order_id = ?
+                """,
+                (self.order["order_id"],),
+            )
+            current_order = cursor.fetchone()
+            if not current_order or current_order["order_status"] not in ("OPEN", "PARTIAL"):
+                conn.rollback()
+                await interaction.response.send_message(
+                    "❌ This listing is no longer available.", ephemeral=True
+                )
+                return
+
+            if current_order["user_id"] == interaction.user.id:
+                conn.rollback()
+                await interaction.response.send_message(
+                    "❌ You cannot express interest in your own listing.", ephemeral=True
+                )
+                return
+
+            cursor.execute(
+                """
+                SELECT COALESCE(SUM(shares_count), 0) AS total
+                FROM market_acceptances
+                WHERE order_id = ? AND status IN ('PENDING', 'ACCEPTED')
+                """,
+                (self.order["order_id"],),
+            )
+            pending_total = cursor.fetchone()["total"]
+            available = max(0.0, current_order["shares_count"] - pending_total)
+            if shares > available + 1e-9:
+                conn.rollback()
+                await interaction.response.send_message(
+                    f"❌ Only {available:.2f} shares remain available on this listing.",
+                    ephemeral=True,
+                )
+                return
+
+            cursor.execute(
+                "SELECT status FROM market_acceptances WHERE order_id = ? AND user_id = ?",
+                (self.order["order_id"], interaction.user.id),
+            )
+            existing = cursor.fetchone()
+            if existing:
+                conn.rollback()
+                await interaction.response.send_message(
+                    "❌ You already have an acceptance record for this listing.",
+                    ephemeral=True,
+                )
+                return
+
+            if current_order["order_type"] == "SELL":
+                total_cost = shares * current_order["price_per_share"]
                 cursor.execute(
                     "SELECT balance FROM users WHERE user_id = ?",
-                    (interaction.user.id,)
+                    (interaction.user.id,),
                 )
                 row = cursor.fetchone()
                 balance = row["balance"] if row else 0.0
                 if balance < total_cost:
+                    conn.rollback()
                     await interaction.response.send_message(
                         f"❌ Insufficient funds! You need **${total_cost:.2f}** but have **${balance:.2f}**.",
-                        ephemeral=True
+                        ephemeral=True,
                     )
                     return
             else:
-                # Seller needs shares
                 cursor.execute(
                     "SELECT shares_owned FROM shares WHERE user_id = ? AND party_id = ?",
-                    (interaction.user.id, self.order["party_id"])
+                    (interaction.user.id, current_order["party_id"]),
                 )
                 row = cursor.fetchone()
                 owned = row["shares_owned"] if row else 0.0
                 if owned < shares:
+                    conn.rollback()
                     await interaction.response.send_message(
                         f"❌ You don't have enough shares! You own **{owned:.2f}** but need **{shares:.2f}**.",
-                        ephemeral=True
+                        ephemeral=True,
                     )
                     return
-            
-            # Create acceptance
+
             cursor.execute(
                 """
                 INSERT INTO market_acceptances (order_id, user_id, shares_count, price_per_share, status)
                 VALUES (?, ?, ?, ?, 'PENDING')
                 """,
-                (self.order["order_id"], interaction.user.id, shares, self.order["price_per_share"])
+                (
+                    current_order["order_id"],
+                    interaction.user.id,
+                    shares,
+                    current_order["price_per_share"],
+                ),
             )
             acceptance_id = cursor.lastrowid
-            
-            # Log transaction
+
             cursor.execute(
                 """
                 INSERT INTO transaction_log (user_id, transaction_type, amount, description, party_id)
@@ -712,9 +771,9 @@ class ConfirmAcceptanceModal(discord.ui.Modal, title="Express Interest in Offer"
                 """,
                 (
                     interaction.user.id,
-                    f"Expressed interest in order #{self.order['order_id']} for {shares:.2f} shares at ${self.order['price_per_share']:.2f}",
-                    self.order["party_id"]
-                )
+                    f"Expressed interest in order #{current_order['order_id']} for {shares:.2f} shares at ${current_order['price_per_share']:.2f}",
+                    current_order["party_id"],
+                ),
             )
             conn.commit()
         
