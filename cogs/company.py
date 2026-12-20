@@ -1146,8 +1146,25 @@ class CompanyCog(commands.Cog):
                     await interaction.followup.send("❌ Only admins can delete a corporation.")
                     return
 
-            # Delete dependent loan rows before the referenced company row.
+            # Delete dependent rows before their referenced parent records.
+            cursor.execute(
+                "DELETE FROM loan_payments WHERE request_id IN (SELECT request_id FROM loan_requests WHERE company_id = ?)",
+                (clean_id,),
+            )
             cursor.execute("DELETE FROM loan_requests WHERE company_id = ?", (clean_id,))
+            cursor.execute(
+                "DELETE FROM board_votes WHERE election_id IN (SELECT election_id FROM board_elections WHERE company_id = ?)",
+                (clean_id,),
+            )
+            cursor.execute(
+                "DELETE FROM board_candidates WHERE election_id IN (SELECT election_id FROM board_elections WHERE company_id = ?)",
+                (clean_id,),
+            )
+            cursor.execute("DELETE FROM board_elections WHERE company_id = ?", (clean_id,))
+            cursor.execute(
+                "DELETE FROM company_ballots WHERE vote_id IN (SELECT vote_id FROM company_votes WHERE company_id = ?)",
+                (clean_id,),
+            )
             cursor.execute("DELETE FROM parties WHERE party_id = ?", (clean_id,))
             cursor.execute("DELETE FROM shares WHERE party_id = ?", (clean_id,))
             cursor.execute("DELETE FROM market_orders WHERE party_id = ?", (clean_id,))
