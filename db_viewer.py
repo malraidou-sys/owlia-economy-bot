@@ -704,7 +704,7 @@ HTML_TEMPLATE = """
                 <td><code>#${t.log_id}</code></td>
                 <td><code>${t.user_id}</code></td>
                 <td><span class="badge ${t.amount > 0 ? 'green' : t.amount < 0 ? 'red' : 'gray'}">${t.transaction_type}</span></td>
-                <td>${t.amount !== 0 ? formatCurrency(t.amount) : '-'}</td>
+                <td>${t.amount_exact ? formatExactMoney(t.amount_exact) : (t.amount !== 0 ? formatCurrency(t.amount) : '-')}</td>
                 <td>${t.party_id || '-'}</td>
                 <td style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${t.description || ''}">${t.description || '-'}</td>
                 <td>${formatDate(t.timestamp)}</td>
@@ -1263,7 +1263,7 @@ if __name__ == "__main__":
                 <td><code>#${t.log_id}</code></td>
                 <td><code>${t.user_id}</code></td>
                 <td><span class="badge ${t.amount > 0 ? 'green' : t.amount < 0 ? 'red' : 'gray'}">${t.transaction_type}</span></td>
-                <td>${t.amount !== 0 ? formatCurrency(t.amount) : '-'}</td>
+                <td>${t.amount_exact ? formatExactMoney(t.amount_exact) : (t.amount !== 0 ? formatCurrency(t.amount) : '-')}</td>
                 <td>${t.party_id || '-'}</td>
                 <td style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${t.description || ''}">${t.description || '-'}</td>
                 <td>${formatDate(t.timestamp)}</td>
@@ -1826,7 +1826,7 @@ if __name__ == "__main__":
                 <td><code>#${t.log_id}</code></td>
                 <td><code>${t.user_id}</code></td>
                 <td><span class="badge ${t.amount > 0 ? 'green' : t.amount < 0 ? 'red' : 'gray'}">${t.transaction_type}</span></td>
-                <td>${t.amount !== 0 ? formatCurrency(t.amount) : '-'}</td>
+                <td>${t.amount_exact ? formatExactMoney(t.amount_exact) : (t.amount !== 0 ? formatCurrency(t.amount) : '-')}</td>
                 <td>${t.party_id || '-'}</td>
                 <td style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${t.description || ''}">${t.description || '-'}</td>
                 <td>${formatDate(t.timestamp)}</td>
@@ -2389,7 +2389,7 @@ if __name__ == "__main__":
                 <td><code>#${t.log_id}</code></td>
                 <td><code>${t.user_id}</code></td>
                 <td><span class="badge ${t.amount > 0 ? 'green' : t.amount < 0 ? 'red' : 'gray'}">${t.transaction_type}</span></td>
-                <td>${t.amount !== 0 ? formatCurrency(t.amount) : '-'}</td>
+                <td>${t.amount_exact ? formatExactMoney(t.amount_exact) : (t.amount !== 0 ? formatCurrency(t.amount) : '-')}</td>
                 <td>${t.party_id || '-'}</td>
                 <td style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${t.description || ''}">${t.description || '-'}</td>
                 <td>${formatDate(t.timestamp)}</td>
@@ -2946,7 +2946,7 @@ if __name__ == "__main__":
                 <td><code>#${t.log_id}</code></td>
                 <td><code>${t.user_id}</code></td>
                 <td><span class="badge ${t.amount > 0 ? 'green' : t.amount < 0 ? 'red' : 'gray'}">${t.transaction_type}</span></td>
-                <td>${t.amount !== 0 ? formatCurrency(t.amount) : '-'}</td>
+                <td>${t.amount_exact ? formatExactMoney(t.amount_exact) : (t.amount !== 0 ? formatCurrency(t.amount) : '-')}</td>
                 <td>${t.party_id || '-'}</td>
                 <td style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${t.description || ''}">${t.description || '-'}</td>
                 <td>${formatDate(t.timestamp)}</td>
@@ -3504,7 +3504,7 @@ if __name__ == "__main__":
                 <td><code>#${t.log_id}</code></td>
                 <td><code>${t.user_id}</code></td>
                 <td><span class="badge ${t.amount > 0 ? 'green' : t.amount < 0 ? 'red' : 'gray'}">${t.transaction_type}</span></td>
-                <td>${t.amount !== 0 ? formatCurrency(t.amount) : '-'}</td>
+                <td>${t.amount_exact ? formatExactMoney(t.amount_exact) : (t.amount !== 0 ? formatCurrency(t.amount) : '-')}</td>
                 <td>${t.party_id || '-'}</td>
                 <td style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${t.description || ''}">${t.description || '-'}</td>
                 <td>${formatDate(t.timestamp)}</td>
