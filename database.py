@@ -335,12 +335,17 @@ def init_db():
                 user_id INTEGER,
                 transaction_type TEXT,
                 amount REAL,
+                amount_exact TEXT,
                 description TEXT,
                 party_id TEXT,
                 timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """
         )
+        cursor.execute("PRAGMA table_info(transaction_log)")
+        transaction_columns = {row["name"] for row in cursor.fetchall()}
+        if "amount_exact" not in transaction_columns:
+            cursor.execute("ALTER TABLE transaction_log ADD COLUMN amount_exact TEXT")
 
         # ─── SHOUT SYSTEM TABLES ──────────────────────────────────────────────
         cursor.execute(
