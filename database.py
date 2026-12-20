@@ -791,6 +791,39 @@ def get_order_remaining_shares(order_id: int) -> float:
         return max(0.0, order["shares_count"] - total_accepted)
 
 
+def delete_entity_data(cursor, entity_id: str):
+    """Delete an entity and its dependent records in foreign-key-safe order."""
+    cursor.execute(
+        "DELETE FROM loan_payments WHERE request_id IN (SELECT request_id FROM loan_requests WHERE company_id = ?)",
+        (entity_id,),
+    )
+    cursor.execute("DELETE FROM loan_requests WHERE company_id = ?", (entity_id,))
+    cursor.execute(
+        "DELETE FROM board_votes WHERE election_id IN (SELECT election_id FROM board_elections WHERE company_id = ?)",
+        (entity_id,),
+    )
+    cursor.execute(
+        "DELETE FROM board_candidates WHERE election_id IN (SELECT election_id FROM board_elections WHERE company_id = ?)",
+        (entity_id,),
+    )
+    cursor.execute("DELETE FROM board_elections WHERE company_id = ?", (entity_id,))
+    cursor.execute(
+        "DELETE FROM company_ballots WHERE vote_id IN (SELECT vote_id FROM company_votes WHERE company_id = ?)",
+        (entity_id,),
+    )
+    cursor.execute("DELETE FROM company_votes WHERE company_id = ?", (entity_id,))
+    cursor.execute("DELETE FROM company_paychecks WHERE company_id = ?", (entity_id,))
+    cursor.execute("DELETE FROM company_investments WHERE company_id = ?", (entity_id,))
+    cursor.execute("DELETE FROM board_members WHERE company_id = ?", (entity_id,))
+    cursor.execute("DELETE FROM party_member_stats WHERE party_id = ?", (entity_id,))
+    cursor.execute("DELETE FROM barred_users WHERE party_id = ?", (entity_id,))
+    cursor.execute("DELETE FROM shares WHERE party_id = ?", (entity_id,))
+    # Child market rows cascade from market_orders because foreign keys are enabled.
+    cursor.execute("DELETE FROM market_orders WHERE party_id = ?", (entity_id,))
+    cursor.execute("DELETE FROM stock_history WHERE party_id = ?", (entity_id,))
+    cursor.execute("DELETE FROM parties WHERE party_id = ?", (entity_id,))
+
+
 async def execute_trade(
     conn,
     cursor,
