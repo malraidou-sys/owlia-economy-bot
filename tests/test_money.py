@@ -74,3 +74,28 @@ def test_zero_policy():
     assert parse_money("0") == Decimal("0")
     with pytest.raises(MoneyError):
         parse_money("0", allow_zero=False)
+
+
+def test_exact_wallet_keeps_large_values_and_syncs_legacy_deltas(tmp_path, monkeypatch):
+    import database
+
+    monkeypatch.setattr(database, "DB_NAME", str(tmp_path / "wallet.sqlite3"))
+    database.init_db()
+
+    with database.get_db() as conn:
+        conn.execute(
+            "INSERT INTO users (user_id, balance, message_count, premium_credits) VALUES (77, 100, 0, 0)"
+        )
+        wallet, savings = database.get_wallet_balances(conn.cursor(), 77)
+        assert wallet == Decimal("100")
+        assert savings == Decimal("0")
+
+        huge = parse_money("1 10^1000")
+        database.set_wallet_balances(conn.cursor(), 77, wallet=huge)
+        assert database.get_wallet_balances(conn.cursor(), 77)[0] == huge
+
+        # Existing legacy code can still apply a small balance delta. The
+        # database trigger carries that delta into the exact TEXT wallet.
+        conn.execute("UPDATE users SET balance = balance + 1 WHERE user_id = 77")
+        updated = database.get_wallet_balances(conn.cursor(), 77)[0]
+        assert updated == add_money(huge, "1")
