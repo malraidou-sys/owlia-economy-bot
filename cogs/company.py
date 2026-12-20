@@ -1176,7 +1176,7 @@ class CompanyCog(commands.Cog):
                         return
                     if len(partners) > 1:
                         await interaction.followup.send(
-                            "❌ Partnership deletion requires approval from all partners. Use the partnership dissolution vote."
+                            "❌ Multi-partner dissolution voting is not implemented yet. An administrator must delete this partnership."
                         )
                         return
 
