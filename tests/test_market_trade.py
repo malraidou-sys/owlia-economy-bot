@@ -1,4 +1,5 @@
 import asyncio
+import sqlite3
 
 import pytest
 
@@ -242,3 +243,30 @@ def test_financial_validators_reject_negative_and_non_finite_values():
     assert not InputValidator.validate_amount(float("nan"))[0]
     assert not InputValidator.validate_amount(float("inf"))[0]
     assert not InputValidator.validate_shares(float("nan"))[0]
+
+
+def test_legacy_paycheck_table_is_migrated(tmp_path):
+    legacy_path = tmp_path / "legacy.sqlite3"
+    with sqlite3.connect(legacy_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE company_paychecks (
+                company_id TEXT,
+                user_id INTEGER,
+                salary REAL DEFAULT 0.0,
+                PRIMARY KEY (company_id, user_id)
+            )
+            """
+        )
+
+    database.DB_NAME = str(legacy_path)
+    database.init_db()
+
+    with database.get_db() as conn:
+        columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(company_paychecks)").fetchall()
+        }
+        assert "last_paid_at" in columns
+        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
