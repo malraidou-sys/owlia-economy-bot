@@ -6,6 +6,8 @@ from database import init_db, get_db
 from views import MarketInteractView, StockBoardView
 from dotenv import load_dotenv
 from aiohttp import web
+
+load_dotenv()
 import json
 from datetime import datetime
 from safety import setup_safety, SAFETY_CONFIG
@@ -22,7 +24,7 @@ class EconomyBot(commands.Bot):
         super().__init__(command_prefix="!", intents=intents)
         self.MARKET_CHANNELS = {}
         self.ACTIVE_BIDS = {}
-        self.GUILD_ID = 1533217862100062238
+        self.GUILD_ID = int(os.getenv("GUILD_ID", "0") or 0)
 
     def load_market_channels(self):
         with get_db() as conn:
@@ -215,25 +217,23 @@ class EconomyBot(commands.Bot):
             except Exception as e:
                 print(f"❌ Failed to load {cog}: {e}")
 
-        # Force sync commands to guild - normal way
-        guild = discord.Object(id=self.GUILD_ID)
-        
-        # Clear existing commands
-        self.tree.clear_commands(guild=guild)
-        await self.tree.sync(guild=guild)
-        
-        # Copy global commands and sync
-        self.tree.copy_global_to(guild=guild)
-        
+        # Sync only this bot's application commands. Never clear the guild command
+        # tree, since that can remove commands registered by other extensions.
         try:
-            synced = await self.tree.sync(guild=guild)
-            print(f"✅ Synced {len(synced)} commands to guild {self.GUILD_ID}")
+            if self.GUILD_ID:
+                guild = discord.Object(id=self.GUILD_ID)
+                self.tree.copy_global_to(guild=guild)
+                synced = await self.tree.sync(guild=guild)
+                print(f"✅ Synced {len(synced)} commands to guild {self.GUILD_ID}")
+            else:
+                synced = await self.tree.sync()
+                print(f"✅ Synced {len(synced)} global commands")
             for cmd in synced[:10]:
                 print(f"   - /{cmd.name}")
             if len(synced) > 10:
                 print(f"   ... and {len(synced) - 10} more")
         except Exception as e:
-            print(f"❌ Failed to sync guild commands: {e}")
+            print(f"❌ Failed to sync application commands: {e}")
 
         # Start the API server for stock data on port 8081
         asyncio.create_task(self.start_api_server())
@@ -350,7 +350,8 @@ class EconomyBot(commands.Bot):
             return web.json_response(result, headers=headers)
             
         except Exception as e:
-            return web.json_response({"error": str(e)}, status=500, headers=headers)
+            print(f"Stock API error: {e}")
+            return web.json_response({"error": "Internal server error"}, status=500, headers=headers)
 
     async def handle_stock_history(self, request):
         """API endpoint to get historical stock data for a specific party"""
@@ -360,12 +361,16 @@ class EconomyBot(commands.Bot):
             "Access-Control-Allow-Methods": "GET, OPTIONS"
         }
         
-        party_id = request.query.get('party_id')
-        days = int(request.query.get('days', 7))
-        
-        if not party_id:
-            return web.json_response({"error": "party_id required"}, status=400, headers=headers)
-        
+        party_id = (request.query.get('party_id') or "").strip()
+        if not party_id or len(party_id) > 64:
+            return web.json_response({"error": "A valid party_id is required"}, status=400, headers=headers)
+        try:
+            days = int(request.query.get('days', 7))
+        except (TypeError, ValueError):
+            return web.json_response({"error": "days must be an integer"}, status=400, headers=headers)
+        if not 1 <= days <= 3650:
+            return web.json_response({"error": "days must be between 1 and 3650"}, status=400, headers=headers)
+
         try:
             from datetime import datetime, timedelta
             conn = get_db()
@@ -406,6 +411,7 @@ async def on_ready():
 
 
 if __name__ == "__main__":
-    load_dotenv()
     TOKEN = os.getenv("DISCORD_TOKEN")
+    if not TOKEN:
+        raise SystemExit("DISCORD_TOKEN is missing. Add it to your .env file.")
     bot.run(TOKEN)
