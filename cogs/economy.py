@@ -421,12 +421,12 @@ class EconomyCog(commands.Cog):
     @safety_wrapper("financial")
     @financial_safety(required_balance=False)
     async def party_bid(
+        self,
+        interaction: discord.Interaction,
+        party_id: str,
+        bid_amount: float = 0.0,
+    ):
         async with self._bid_lock:
-            self,
-            interaction: discord.Interaction,
-            party_id: str,
-            bid_amount: float = 0.0,
-        ):
             await interaction.response.defer(ephemeral=True)
             
             # Safety: Validate party_id
