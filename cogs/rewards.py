@@ -7,7 +7,7 @@ from discord.ext import commands
 import datetime
 import random
 import string
-from database import get_db
+from database import adjust_wallet, get_db
 from safety import safety_wrapper, financial_safety, InputValidator
 from utils.errors import SmartErrorMessages
 
@@ -206,13 +206,15 @@ class RewardsCog(commands.Cog):
             
             cursor.execute(
                 """
-                INSERT INTO users (user_id, balance, message_count, premium_credits) 
+                INSERT OR IGNORE INTO users (user_id, balance, message_count, premium_credits)
                 VALUES (?, 0, 0, 0)
-                ON CONFLICT(user_id) DO UPDATE SET 
-                    balance = balance + ?,
-                    {column_name} = ?
-                """.format(column_name=column_name),
-                (interaction.user.id, final_amount, datetime.datetime.now().isoformat())
+                """,
+                (interaction.user.id,),
+            )
+            adjust_wallet(cursor, interaction.user.id, final_amount)
+            cursor.execute(
+                f"UPDATE users SET {column_name} = ? WHERE user_id = ?",
+                (datetime.datetime.now().isoformat(), interaction.user.id),
             )
             
             cursor.execute(
@@ -597,12 +599,12 @@ class RewardsCog(commands.Cog):
             
             cursor.execute(
                 """
-                INSERT INTO users (user_id, balance, message_count, premium_credits) 
+                INSERT OR IGNORE INTO users (user_id, balance, message_count, premium_credits)
                 VALUES (?, 0, 0, 0)
-                ON CONFLICT(user_id) DO UPDATE SET balance = balance + ?
                 """,
-                (interaction.user.id, coupon["amount"])
+                (interaction.user.id,),
             )
+            adjust_wallet(cursor, interaction.user.id, coupon["amount"])
             
             cursor.execute(
                 """
