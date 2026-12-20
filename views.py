@@ -1140,13 +1140,10 @@ class OrderManageView(discord.ui.View):
             if current_order["order_type"] == "BUY":
                 refund = current_order["shares_count"] * current_order["price_per_share"]
                 cursor.execute(
-                    """
-                    INSERT INTO users (user_id, balance, message_count, premium_credits)
-                    VALUES (?, ?, 0, 0)
-                    ON CONFLICT(user_id) DO UPDATE SET balance = balance + excluded.balance
-                    """,
-                    (interaction.user.id, refund),
+                    "INSERT OR IGNORE INTO users (user_id, balance, message_count, premium_credits) VALUES (?, 0, 0, 0)",
+                    (interaction.user.id,),
                 )
+                adjust_wallet(cursor, interaction.user.id, refund)
             else:
                 # Return shares to user
                 cursor.execute(
