@@ -182,6 +182,8 @@ docker run -d --name owlia-bot -v $(pwd)/data:/app/data owlia-bot
 | `/register_party` | Create a political party | `/register_party party_id:democrats name:Democrats role:@Democrat` |
 | `/manage_party` | Manage party properties | `/manage_party party_id:democrats action:edit_name new_name:"New Name"` |
 | `/add_balance` | Add money to a user | `/add_balance target:@user amount:100` |
+| `/remove_balance` | Remove money from a user | `/remove_balance target:@user amount:100` |
+| `/set_balance` | Set a user's wallet balance | `/set_balance target:@user amount:100` |
 | `/safety_status` | View safety system status | `/safety_status` |
 | `/suspend_user` | Suspend a user | `/suspend_user user:@user reason:"Spam" duration_hours:24` |
 
