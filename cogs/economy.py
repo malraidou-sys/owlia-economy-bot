@@ -307,25 +307,23 @@ class EconomyCog(commands.Cog):
         target: discord.User,
         amount: float,
     ):
-        await interaction.response.defer(ephemeral=True)
-        
         # Safety: Validate party_id
         valid, msg = InputValidator.validate_party_id(party_id)
         if not valid:
-            await interaction.followup.send(f"❌ {msg}", ephemeral=True)
+            await interaction.response.send_message(f"❌ {msg}", ephemeral=True)
             return
         
         # Safety: Validate amount
         valid, msg = InputValidator.validate_amount(amount, allow_zero=False)
         if not valid:
-            await interaction.followup.send(
+            await interaction.response.send_message(
                 SmartErrorMessages.invalid_amount(amount),
                 ephemeral=True
             )
             return
         
         if amount <= 0:
-            await interaction.followup.send(
+            await interaction.response.send_message(
                 SmartErrorMessages.invalid_amount(amount),
                 ephemeral=True
             )
@@ -338,14 +336,14 @@ class EconomyCog(commands.Cog):
         )
 
         if not party:
-            await interaction.followup.send(
+            await interaction.response.send_message(
                 f"❌ You do not manage entity `{clean_party_id}`.",
                 ephemeral=True
             )
             return
 
         if party["treasury"] < amount:
-            await interaction.followup.send(
+            await interaction.response.send_message(
                 SmartErrorMessages.insufficient_treasury(
                     party["treasury"], 
                     amount, 
@@ -359,10 +357,18 @@ class EconomyCog(commands.Cog):
         async def execute_treasury_spend(modal_interaction: discord.Interaction):
             with get_db() as conn:
                 cursor = conn.cursor()
+                cursor.execute("BEGIN IMMEDIATE")
                 cursor.execute(
-                    "UPDATE parties SET treasury = treasury - ? WHERE party_id = ?",
-                    (amount, clean_party_id),
+                    "UPDATE parties SET treasury = treasury - ? WHERE party_id = ? AND treasury >= ?",
+                    (amount, clean_party_id, amount),
                 )
+                if cursor.rowcount != 1:
+                    conn.rollback()
+                    await modal_interaction.response.send_message(
+                        "❌ The entity treasury changed and no longer has enough funds.",
+                        ephemeral=True,
+                    )
+                    return
                 cursor.execute(
                     """
                     INSERT INTO users (user_id, balance, message_count, premium_credits) VALUES (?, ?, 0, 0)
@@ -400,7 +406,7 @@ class EconomyCog(commands.Cog):
             execute_treasury_spend,
             "treasury_spend"
         )
-        await interaction.followup.send_modal(modal)
+        await interaction.response.send_modal(modal)
 
     @app_commands.command(
         name="party_bid",
