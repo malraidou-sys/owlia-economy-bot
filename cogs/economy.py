@@ -158,17 +158,17 @@ class EconomyCog(commands.Cog):
                 # Log transaction
                 cursor.execute(
                     """
-                    INSERT INTO transaction_log (user_id, transaction_type, amount, description, party_id)
-                    VALUES (?, ?, ?, ?, ?)
+                    INSERT INTO transaction_log (user_id, transaction_type, amount, amount_exact, description, party_id)
+                    VALUES (?, ?, 0, ?, ?, ?)
                     """,
-                    (interaction.user.id, "pay", -amount, f"Payment to {target.display_name}", None)
+                    (interaction.user.id, "pay", "-" + format(amount, "f"), f"Payment to {target.display_name}", None)
                 )
                 cursor.execute(
                     """
-                    INSERT INTO transaction_log (user_id, transaction_type, amount, description, party_id)
-                    VALUES (?, ?, ?, ?, ?)
+                    INSERT INTO transaction_log (user_id, transaction_type, amount, amount_exact, description, party_id)
+                    VALUES (?, ?, 0, ?, ?, ?)
                     """,
-                    (target.id, "pay", amount, f"Payment from {interaction.user.display_name}", None)
+                    (target.id, "pay", format(amount, "f"), f"Payment from {interaction.user.display_name}", None)
                 )
                 conn.commit()
 
