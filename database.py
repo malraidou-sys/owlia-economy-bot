@@ -9,12 +9,12 @@ def get_db():
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 30000")
-    conn.execute("PRAGMA journal_mode = WAL")
     return conn
 
 
 def init_db():
     with get_db() as conn:
+        conn.execute("PRAGMA journal_mode = WAL")
         cursor = conn.cursor()
         cursor.execute(
             """
@@ -939,13 +939,15 @@ async def execute_trade(
             (order_id,),
         )
 
-    cursor.execute(
-        """
-        INSERT INTO transaction_log (user_id, transaction_type, amount, description, party_id)
-        VALUES (?, 'market_trade', ?, ?, ?)
-        """,
-        (buyer_id, -total_cost, f"Bought {shares:.2f} shares from order #{order_id}", party_id),
-    )
+    buyer_log_amount = -total_cost if order_type == "SELL" else (original_cost - total_cost)
+    if buyer_log_amount != 0:
+        cursor.execute(
+            """
+            INSERT INTO transaction_log (user_id, transaction_type, amount, description, party_id)
+            VALUES (?, 'market_trade', ?, ?, ?)
+            """,
+            (buyer_id, buyer_log_amount, f"Market order #{order_id} settlement", party_id),
+        )
     cursor.execute(
         """
         INSERT INTO transaction_log (user_id, transaction_type, amount, description, party_id)
