@@ -2,7 +2,7 @@ import sqlite3
 import datetime
 from decimal import Decimal
 
-from money import money_from_db, money_to_db, parse_money
+from money import add_signed_money, money_from_db, money_to_db, parse_money
 
 DB_NAME = "server_economy.db"
 
@@ -13,10 +13,10 @@ def get_db():
     sync_state = {"suppressed": False}
 
     def decimal_add(left, right):
-        return format(money_from_db(left) + money_from_db(right), "f")
+        return format(add_signed_money(money_from_db(left), money_from_db(right)), "f")
 
     def decimal_delta(old_value, new_value):
-        return format(money_from_db(new_value) - money_from_db(old_value), "f")
+        return format(add_signed_money(money_from_db(new_value), -money_from_db(old_value)), "f")
 
     def wallet_sync_suppressed():
         return int(sync_state["suppressed"])
