@@ -262,13 +262,39 @@ class BuyFromBotView(discord.ui.View):
         total_cost = self.shares * self.price_per_share
         with get_db() as conn:
             cursor = conn.cursor()
-            
+            cursor.execute("BEGIN IMMEDIATE")
+
             cursor.execute(
                 "SELECT balance FROM users WHERE user_id = ?",
                 (interaction.user.id,),
             )
             user_row = cursor.fetchone()
             user_bal = user_row["balance"] if user_row else 0.0
+
+            cursor.execute(
+                "SELECT treasury, total_shares FROM parties WHERE party_id = ?",
+                (self.party_id,),
+            )
+            p_data = cursor.fetchone()
+            if not p_data:
+                await interaction.response.send_message(
+                    "❌ This entity is no longer available.", ephemeral=True
+                )
+                return
+
+            cursor.execute(
+                "SELECT COALESCE(SUM(shares_owned), 0) AS owned FROM shares WHERE party_id = ?",
+                (self.party_id,),
+            )
+            owned_row = cursor.fetchone()
+            available_shares = max(0.0, p_data["total_shares"] - owned_row["owned"])
+
+            if available_shares < self.shares:
+                await interaction.response.send_message(
+                    f"❌ Only {available_shares:.2f} unissued shares remain.",
+                    ephemeral=True,
+                )
+                return
 
             if user_bal < total_cost:
                 await interaction.response.send_message(
@@ -279,10 +305,16 @@ class BuyFromBotView(discord.ui.View):
 
             # Deduct money from user
             cursor.execute(
-                "UPDATE users SET balance = balance - ? WHERE user_id = ?",
-                (total_cost, interaction.user.id),
+                "UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
+                (total_cost, interaction.user.id, total_cost),
             )
-            
+            if cursor.rowcount != 1:
+                await interaction.response.send_message(
+                    "❌ Your balance changed and is no longer sufficient.",
+                    ephemeral=True,
+                )
+                return
+
             # Give shares to user (bot's unissued shares)
             cursor.execute(
                 """
@@ -302,8 +334,6 @@ class BuyFromBotView(discord.ui.View):
             )
             
             # Get current price for display
-            cursor.execute("SELECT treasury, total_shares FROM parties WHERE party_id = ?", (self.party_id,))
-            p_data = cursor.fetchone()
             current_price = p_data["treasury"] / p_data["total_shares"] if p_data["total_shares"] > 0 else 0.0
             
             conn.commit()
