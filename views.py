@@ -1238,8 +1238,12 @@ class PendingAcceptanceView(discord.ui.View):
             return
         
         # Execute the trade
-        buyer_id = self.acceptance["user_id"]
-        seller_id = self.order["user_id"]
+        if self.order["order_type"] == "SELL":
+            buyer_id = self.acceptance["user_id"]
+            seller_id = self.order["user_id"]
+        else:
+            buyer_id = self.order["user_id"]
+            seller_id = self.acceptance["user_id"]
         try:
             with get_db() as conn:
                 cursor = conn.cursor()
