@@ -110,6 +110,13 @@ def format_money(value: MoneyInput, *, currency: str = "$") -> str:
                 scaled = amount / factor
                 rendered = format(scaled.quantize(Decimal("0.01")), "f").rstrip("0").rstrip(".")
             return f"{currency}{rendered}{suffix}"
+    if amount >= Decimal("1e33"):
+        exponent = amount.adjusted()
+        with localcontext() as ctx:
+            ctx.prec = max(10050, len(amount.as_tuple().digits) + 40)
+            mantissa = amount.scaleb(-exponent)
+            rendered = format(mantissa.quantize(Decimal("0.01")), "f").rstrip("0").rstrip(".")
+        return f"{currency}{rendered}e{exponent}"
     return f"{currency}{format(amount, 'f')}"
 
 
