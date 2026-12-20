@@ -1,4 +1,5 @@
 from decimal import Decimal, localcontext
+import sqlite3
 
 import pytest
 
@@ -100,6 +101,11 @@ def test_exact_wallet_keeps_large_values_and_syncs_legacy_deltas(tmp_path, monke
         conn.execute("UPDATE users SET balance = balance + 1 WHERE user_id = 77")
         updated = database.get_wallet_balances(conn.cursor(), 77)[0]
         assert updated == add_money(huge, "1")
+
+        database.set_wallet_balances(conn.cursor(), 77, wallet="10")
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("UPDATE users SET balance = balance - 11 WHERE user_id = 77")
+        assert database.get_wallet_balances(conn.cursor(), 77)[0] == Decimal("10")
 
 
 def test_wallet_savings_transfer_preserves_exact_total(tmp_path, monkeypatch):
