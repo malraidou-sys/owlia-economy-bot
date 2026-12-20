@@ -3,11 +3,12 @@ import datetime
 import discord
 from discord import app_commands
 from discord.ext import commands
-from database import get_db, get_user_managed_parties
+from database import get_db, get_user_managed_parties, get_wallet_balances, set_wallet_balances
 from views import TreasuryPartySelect, HistoryView
 from safety import safety_wrapper, financial_safety, InputValidator
 from utils.errors import SmartErrorMessages
 from cogs.modals import ConfirmTransactionModal
+from money import MoneyError, format_money, parse_money
 
 
 class EconomyCog(commands.Cog):
@@ -91,21 +92,14 @@ class EconomyCog(commands.Cog):
         self,
         interaction: discord.Interaction,
         target: discord.User,
-        amount: float
+        amount: str
     ):
-        # Safety: Validate amount
-        valid, msg = InputValidator.validate_amount(amount, allow_zero=False)
-        if not valid:
+        try:
+            amount = parse_money(amount, allow_zero=False)
+        except MoneyError:
             await interaction.response.send_message(
-                SmartErrorMessages.invalid_amount(amount),
-                ephemeral=True
-            )
-            return
-
-        if amount <= 0:
-            await interaction.response.send_message(
-                SmartErrorMessages.invalid_amount(amount),
-                ephemeral=True
+                "❌ Invalid amount. Use values like `250`, `1.5M`, `3T`, or `2NO`.",
+                ephemeral=True,
             )
             return
 
@@ -125,12 +119,7 @@ class EconomyCog(commands.Cog):
 
         with get_db() as conn:
             cursor = conn.cursor()
-            cursor.execute(
-                "SELECT balance FROM users WHERE user_id = ?",
-                (interaction.user.id,)
-            )
-            sender_row = cursor.fetchone()
-            sender_bal = sender_row["balance"] if sender_row else 0.0
+            sender_bal, _ = get_wallet_balances(cursor, interaction.user.id)
 
             if sender_bal < amount:
                 await interaction.response.send_message(
@@ -145,11 +134,9 @@ class EconomyCog(commands.Cog):
                 cursor = conn.cursor()
                 cursor.execute("BEGIN IMMEDIATE")
 
-                cursor.execute(
-                    "UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
-                    (amount, interaction.user.id, amount),
-                )
-                if cursor.rowcount != 1:
+                sender_wallet, sender_savings = get_wallet_balances(cursor, interaction.user.id)
+                target_wallet, target_savings = get_wallet_balances(cursor, target.id)
+                if sender_wallet < amount:
                     conn.rollback()
                     await modal_interaction.response.send_message(
                         "❌ Your balance changed and is no longer sufficient for this payment.",
@@ -157,12 +144,15 @@ class EconomyCog(commands.Cog):
                     )
                     return
 
-                cursor.execute(
-                    """
-                    INSERT INTO users (user_id, balance, message_count, premium_credits) VALUES (?, ?, 0, 0)
-                    ON CONFLICT(user_id) DO UPDATE SET balance = balance + ?
-                """,
-                    (target.id, amount, amount)
+                set_wallet_balances(
+                    cursor,
+                    interaction.user.id,
+                    wallet=sender_wallet - amount,
+                )
+                set_wallet_balances(
+                    cursor,
+                    target.id,
+                    wallet=target_wallet + amount,
                 )
                 
                 # Log transaction
@@ -183,13 +173,13 @@ class EconomyCog(commands.Cog):
                 conn.commit()
 
             await modal_interaction.response.send_message(
-                f"✅ Successfully sent **${amount:.2f}** to {target.mention}!",
+                f"✅ Successfully sent **{format_money(amount)}** to {target.mention}!",
                 ephemeral=True
             )
 
             try:
                 await target.send(
-                    f"💸 **{interaction.user.display_name}** sent you **${amount:.2f}**!"
+                    f"💸 **{interaction.user.display_name}** sent you **{format_money(amount)}**!"
                 )
             except discord.Forbidden:
                 pass
