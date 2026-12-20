@@ -1,4 +1,5 @@
 import discord
+import math
 from discord import app_commands
 from discord.ext import commands
 from database import get_db, get_order_acceptances, get_order_remaining_shares, get_total_accepted_shares
@@ -31,7 +32,7 @@ class MarketCog(commands.Cog):
     ):
         # Do NOT defer here - modals require interaction.response
         guild_id = interaction.guild_id
-        if shares <= 0:
+        if not math.isfinite(shares) or shares <= 0 or shares > 1000000:
             await interaction.response.send_message(
                 SmartErrorMessages.invalid_amount(shares, 0.01, 1000000.0),
                 ephemeral=True
@@ -90,6 +91,12 @@ class MarketCog(commands.Cog):
                 if clean_suggested in ["Y", "YES"]
                 else price_per_share
             )
+            if not math.isfinite(actual_price) or actual_price <= 0:
+                await interaction.response.send_message(
+                    "❌ Price per share must be a positive finite amount.",
+                    ephemeral=True,
+                )
+                return
 
             if not party["is_company"] and human_shares == 0 and actual_price != standard_cost:
                 await interaction.response.send_message(
@@ -99,6 +106,12 @@ class MarketCog(commands.Cog):
                 return
 
             total_cost = shares * actual_price
+            if not math.isfinite(total_cost) or total_cost <= 0:
+                await interaction.response.send_message(
+                    "❌ The total purchase value is invalid.",
+                    ephemeral=True,
+                )
+                return
             cursor.execute(
                 "SELECT balance FROM users WHERE user_id = ?",
                 (interaction.user.id,),
@@ -203,6 +216,16 @@ class MarketCog(commands.Cog):
                 with get_db() as conn:
                     cursor = conn.cursor()
                     cursor.execute(
+                        "SELECT 1 FROM parties WHERE party_id = ?",
+                        (clean_party_id,),
+                    )
+                    if not cursor.fetchone():
+                        await modal_interaction.response.send_message(
+                            "❌ This entity no longer exists.",
+                            ephemeral=True,
+                        )
+                        return
+                    cursor.execute(
                         "UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
                         (total_cost, interaction.user.id, total_cost),
                     )
@@ -271,7 +294,13 @@ class MarketCog(commands.Cog):
     ):
         # Do NOT defer here - modals require interaction.response
         guild_id = interaction.guild_id
-        if shares <= 0 or price_per_share <= 0:
+        if (
+            not math.isfinite(shares)
+            or not math.isfinite(price_per_share)
+            or shares <= 0
+            or shares > 1000000
+            or price_per_share <= 0
+        ):
             await interaction.response.send_message(
                 SmartErrorMessages.invalid_amount(shares if shares <= 0 else price_per_share, 0.01, 1000000.0),
                 ephemeral=True
@@ -314,6 +343,16 @@ class MarketCog(commands.Cog):
         async def execute_sell(modal_interaction: discord.Interaction):
             with get_db() as conn:
                 cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT 1 FROM parties WHERE party_id = ?",
+                    (clean_party_id,),
+                )
+                if not cursor.fetchone():
+                    await modal_interaction.response.send_message(
+                        "❌ This entity no longer exists.",
+                        ephemeral=True,
+                    )
+                    return
                 # Hold the shares in escrow - they're locked until the order is filled or cancelled
                 # We reduce the user's shares and track them in the order
                 # This prevents double-selling
