@@ -220,6 +220,7 @@ class MarketCog(commands.Cog):
             async def execute_market_order(modal_interaction: discord.Interaction):
                 with get_db() as conn:
                     cursor = conn.cursor()
+                    cursor.execute("BEGIN IMMEDIATE")
                     cursor.execute(
                         "SELECT 1 FROM parties WHERE party_id = ?",
                         (clean_party_id,),
@@ -348,6 +349,7 @@ class MarketCog(commands.Cog):
         async def execute_sell(modal_interaction: discord.Interaction):
             with get_db() as conn:
                 cursor = conn.cursor()
+                cursor.execute("BEGIN IMMEDIATE")
                 cursor.execute(
                     "SELECT 1 FROM parties WHERE party_id = ?",
                     (clean_party_id,),
