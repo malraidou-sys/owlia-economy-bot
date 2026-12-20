@@ -1190,42 +1190,95 @@ class EditPriceModal(discord.ui.Modal, title="Edit Order Price"):
         self.refresh_callback = refresh_callback
     
     async def on_submit(self, interaction: discord.Interaction):
-        if interaction.user.id != self.order["user_id"]:
-            await interaction.response.send_message(
-                "❌ Only the order owner can edit this listing.", ephemeral=True
-            )
-            return
+        import math
+
         try:
             new_price = float(self.new_price.value)
-            if new_price <= 0:
+            if not math.isfinite(new_price) or new_price <= 0:
                 raise ValueError
         except ValueError:
             await interaction.response.send_message(
                 "❌ Please enter a valid positive number.",
-                ephemeral=True
+                ephemeral=True,
             )
             return
-        
+
         with get_db() as conn:
             cursor = conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE")
+            cursor.execute(
+                """
+                SELECT mo.*, COALESCE(mos.status, 'OPEN') AS order_status
+                FROM market_orders mo
+                LEFT JOIN market_order_status mos ON mos.order_id = mo.order_id
+                WHERE mo.order_id = ?
+                """,
+                (self.order["order_id"],),
+            )
+            current = cursor.fetchone()
+            if not current:
+                conn.rollback()
+                await interaction.response.send_message(
+                    "❌ This listing no longer exists.", ephemeral=True
+                )
+                return
+            if interaction.user.id != current["user_id"]:
+                conn.rollback()
+                await interaction.response.send_message(
+                    "❌ Only the order owner can edit this listing.", ephemeral=True
+                )
+                return
+            if current["order_status"] not in ("OPEN", "PARTIAL"):
+                conn.rollback()
+                await interaction.response.send_message(
+                    "❌ Only an active listing can be edited.", ephemeral=True
+                )
+                return
+
+            old_price = float(current["price_per_share"])
+            if current["order_type"] == "BUY":
+                # BUY listings escrow the limit-price value for their remaining
+                # quantity. Keep that escrow aligned with the edited limit.
+                adjustment = (new_price - old_price) * float(current["shares_count"])
+                if adjustment > 0:
+                    cursor.execute(
+                        "UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
+                        (adjustment, interaction.user.id, adjustment),
+                    )
+                    if cursor.rowcount != 1:
+                        conn.rollback()
+                        await interaction.response.send_message(
+                            "❌ You do not have enough available balance to raise this buy order's price.",
+                            ephemeral=True,
+                        )
+                        return
+                elif adjustment < 0:
+                    cursor.execute(
+                        """
+                        INSERT INTO users (user_id, balance, message_count, premium_credits)
+                        VALUES (?, ?, 0, 0)
+                        ON CONFLICT(user_id) DO UPDATE SET balance = balance + excluded.balance
+                        """,
+                        (interaction.user.id, -adjustment),
+                    )
+
             cursor.execute(
                 "UPDATE market_orders SET price_per_share = ? WHERE order_id = ?",
-                (new_price, self.order["order_id"])
+                (new_price, self.order["order_id"]),
             )
             cursor.execute(
                 "UPDATE market_order_status SET updated_at = CURRENT_TIMESTAMP WHERE order_id = ?",
-                (self.order["order_id"],)
+                (self.order["order_id"],),
             )
             conn.commit()
-        
+
         await interaction.response.send_message(
             f"✅ Price updated to **${new_price:.2f}** for order #{self.order['order_id']:03d}.",
-            ephemeral=True
+            ephemeral=True,
         )
-        
+
         if interaction.guild_id:
             await self.refresh_callback(interaction.guild_id)
-
 
 class AcceptanceSelect(discord.ui.Select):
     """Select an acceptance to accept or reject."""
