@@ -649,7 +649,7 @@ class AdminCog(commands.Cog):
 
     @app_commands.command(
         name="set_balance",
-        description="Set a user's wallet balance to an exact amount (Admin only).",
+        description="Set a user's wallet balance (Admin only).",
     )
     @app_commands.describe(
         target="The user whose balance will be changed",
@@ -671,6 +671,7 @@ class AdminCog(commands.Cog):
 
         with get_db() as conn:
             cursor = conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE")
             cursor.execute(
                 "SELECT balance FROM users WHERE user_id = ?",
                 (target.id,),
