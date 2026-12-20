@@ -861,6 +861,10 @@ async def execute_trade(
     if order_type not in ("BUY", "SELL"):
         raise ValueError("Invalid order type.")
 
+    # Lock before reading the order so cancellation, edits, and competing fills
+    # cannot invalidate the state between validation and settlement.
+    cursor.execute("BEGIN IMMEDIATE")
+
     cursor.execute(
         "SELECT * FROM market_orders WHERE order_id = ? AND party_id = ? AND order_type = ?",
         (order_id, party_id, order_type),
