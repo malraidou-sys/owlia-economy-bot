@@ -988,33 +988,86 @@ class CompanyCog(commands.Cog):
         async def execute_repayment(modal_interaction: discord.Interaction):
             with get_db() as conn:
                 cursor = conn.cursor()
-                
-                cursor.execute("UPDATE users SET balance = balance - ? WHERE user_id = ?", (total_owed, interaction.user.id))
-                cursor.execute("UPDATE parties SET treasury = treasury + ? WHERE party_id = ?", (total_owed, loan["company_id"]))
+                cursor.execute("BEGIN IMMEDIATE")
                 cursor.execute(
                     """
-                    INSERT INTO loan_payments (request_id, user_id, amount) VALUES (?, ?, ?)
+                    SELECT amount, interest_rate, company_id
+                    FROM loan_requests
+                    WHERE request_id = ? AND user_id = ? AND status = 'APPROVED'
                     """,
-                    (request_id, interaction.user.id, total_owed)
+                    (request_id, interaction.user.id),
                 )
-                cursor.execute(
-                    "UPDATE loan_requests SET status = 'REPAID' WHERE request_id = ?",
-                    (request_id,)
+                live_loan = cursor.fetchone()
+                if not live_loan:
+                    conn.rollback()
+                    await modal_interaction.response.send_message(
+                        "❌ This loan is no longer awaiting repayment.",
+                        ephemeral=True,
+                    )
+                    return
+
+                live_total = live_loan["amount"] + (
+                    live_loan["amount"] * live_loan["interest_rate"] / 100
                 )
-                
-                # Log transaction
                 cursor.execute(
                     """
-                    INSERT INTO transaction_log (user_id, transaction_type, amount, description, party_id)
-                    VALUES (?, ?, ?, ?, ?)
+                    UPDATE users SET balance = balance - ?
+                    WHERE user_id = ? AND balance >= ?
                     """,
-                    (interaction.user.id, "repay_loan", -total_owed, f"Loan repayment to {loan['company_name']}", loan["company_id"])
+                    (live_total, interaction.user.id, live_total),
+                )
+                if cursor.rowcount != 1:
+                    conn.rollback()
+                    await modal_interaction.response.send_message(
+                        "❌ Your balance changed and is no longer sufficient to repay this loan.",
+                        ephemeral=True,
+                    )
+                    return
+
+                cursor.execute(
+                    "UPDATE parties SET treasury = treasury + ? WHERE party_id = ?",
+                    (live_total, live_loan["company_id"]),
+                )
+                cursor.execute(
+                    """
+                    UPDATE loan_requests SET status = 'REPAID'
+                    WHERE request_id = ? AND status = 'APPROVED'
+                    """,
+                    (request_id,),
+                )
+                if cursor.rowcount != 1:
+                    conn.rollback()
+                    await modal_interaction.response.send_message(
+                        "❌ This loan was already processed.",
+                        ephemeral=True,
+                    )
+                    return
+
+                cursor.execute(
+                    """
+                    INSERT INTO loan_payments (request_id, user_id, amount)
+                    VALUES (?, ?, ?)
+                    """,
+                    (request_id, interaction.user.id, live_total),
+                )
+                cursor.execute(
+                    """
+                    INSERT INTO transaction_log
+                    (user_id, transaction_type, amount, description, party_id)
+                    VALUES (?, 'repay_loan', ?, ?, ?)
+                    """,
+                    (
+                        interaction.user.id,
+                        -live_total,
+                        f"Loan repayment to {loan['company_name']}",
+                        live_loan["company_id"],
+                    ),
                 )
                 conn.commit()
 
             await modal_interaction.response.send_message(
-                f"✅ Loan #{request_id} repaid! Paid **${total_owed:.2f}** to **{loan['company_name']}** (including {loan['interest_rate']}% interest).",
-                ephemeral=True
+                f"✅ Loan #{request_id} repaid! Paid **${live_total:.2f}** to **{loan['company_name']}** (including {live_loan['interest_rate']}% interest).",
+                ephemeral=True,
             )
 
         modal = ConfirmLoanRepaymentModal(
