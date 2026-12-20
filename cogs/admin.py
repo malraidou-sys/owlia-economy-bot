@@ -3,7 +3,7 @@ import sqlite3
 import discord
 from discord import app_commands
 from discord.ext import commands
-from database import get_db
+from database import get_db, delete_entity_data
 from views import SetupView
 from safety import safety_wrapper, financial_safety, InputValidator, SAFETY_CONFIG
 from utils.errors import SmartErrorMessages
@@ -430,20 +430,7 @@ class AdminCog(commands.Cog):
                         "❌ Not even managers can delete parties. Only Admins can delete parties!"
                     )
                     return
-                cursor.execute(
-                    "DELETE FROM parties WHERE party_id = ?", (clean_party_id,)
-                )
-                cursor.execute(
-                    "DELETE FROM shares WHERE party_id = ?", (clean_party_id,)
-                )
-                cursor.execute(
-                    "DELETE FROM market_orders WHERE party_id = ?",
-                    (clean_party_id,),
-                )
-                cursor.execute(
-                    "DELETE FROM stock_history WHERE party_id = ?",
-                    (clean_party_id,),
-                )
+                delete_entity_data(cursor, clean_party_id)
                 conn.commit()
                 await interaction.followup.send(
                     f"🗑️ Party **{party['name']}** (`{clean_party_id}`) has been deleted."
