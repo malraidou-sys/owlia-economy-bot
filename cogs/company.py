@@ -1,4 +1,5 @@
 import discord
+import math
 from discord import app_commands
 from discord.ext import commands, tasks
 from database import get_db, get_user_managed_parties, is_company_shareholder, get_user_share_weight, delete_entity_data
@@ -611,7 +612,7 @@ class CompanyCog(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         clean_id = company_id.strip().lower()
 
-        if amount <= 0:
+        if not math.isfinite(amount) or amount <= 0:
             await interaction.followup.send(
                 SmartErrorMessages.invalid_amount(amount),
                 ephemeral=True
@@ -622,13 +623,14 @@ class CompanyCog(commands.Cog):
             await interaction.followup.send("❌ Duration must be between 1 and 720 hours (30 days).")
             return
 
-        if interest_rate < 0 or interest_rate > 100:
+        if not math.isfinite(interest_rate) or interest_rate < 0 or interest_rate > 100:
             await interaction.followup.send("❌ Interest rate must be between 0 and 100%.")
             return
 
         with get_db() as conn:
             cursor = conn.cursor()
-            
+            cursor.execute("BEGIN IMMEDIATE")
+
             # Check company exists and has enough treasury
             cursor.execute(
                 "SELECT name, treasury FROM parties WHERE party_id = ? AND is_company = 1",
@@ -636,6 +638,7 @@ class CompanyCog(commands.Cog):
             )
             company = cursor.fetchone()
             if not company:
+                conn.rollback()
                 await interaction.followup.send(
                     SmartErrorMessages.party_not_found(clean_id),
                     ephemeral=True
@@ -643,6 +646,7 @@ class CompanyCog(commands.Cog):
                 return
 
             if company["treasury"] < amount:
+                conn.rollback()
                 await interaction.followup.send(
                     SmartErrorMessages.insufficient_treasury(company["treasury"], amount, company["name"]),
                     ephemeral=True
@@ -658,6 +662,7 @@ class CompanyCog(commands.Cog):
                 (clean_id, interaction.user.id)
             )
             if cursor.fetchone():
+                conn.rollback()
                 await interaction.followup.send("❌ You already have a pending or active loan with this company.")
                 return
 
