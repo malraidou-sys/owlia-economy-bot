@@ -1,5 +1,5 @@
 import discord
-from database import get_db, delete_entity_data
+from database import adjust_wallet, get_db, delete_entity_data
 from discord.ext import commands, tasks
 from views import StockBoardView
 import datetime
@@ -161,13 +161,12 @@ class EventsCog(commands.Cog):
                         break
 
                 cursor.execute(
-                    "SELECT message_count, balance FROM users WHERE user_id = ?",
+                    "SELECT message_count FROM users WHERE user_id = ?",
                     (message.author.id,),
                 )
                 row = cursor.fetchone()
 
                 msg_count = row["message_count"] + 1
-                balance = row["balance"]
 
                 if msg_count >= 50:
                     msg_count = 0
@@ -184,7 +183,7 @@ class EventsCog(commands.Cog):
                         )
 
                     actual_payout = base_payout - tax_deducted
-                    balance += actual_payout
+                    adjust_wallet(cursor, message.author.id, actual_payout)
 
                     if tax_deducted > 0:
                         payout_notification = (
@@ -197,8 +196,8 @@ class EventsCog(commands.Cog):
                         )
 
                 cursor.execute(
-                    "UPDATE users SET message_count = ?, balance = ? WHERE user_id = ?",
-                    (msg_count, balance, message.author.id),
+                    "UPDATE users SET message_count = ? WHERE user_id = ?",
+                    (msg_count, message.author.id),
                 )
 
                 if user_party:
@@ -366,13 +365,10 @@ class EventsCog(commands.Cog):
                     continue
 
                 cursor.execute(
-                    """
-                    INSERT INTO users (user_id, balance, message_count, premium_credits)
-                    VALUES (?, ?, 0, 0)
-                    ON CONFLICT(user_id) DO UPDATE SET balance = balance + excluded.balance
-                    """,
-                    (u_id, salary),
+                    "INSERT OR IGNORE INTO users (user_id, balance, message_count, premium_credits) VALUES (?, 0, 0, 0)",
+                    (u_id,),
                 )
+                adjust_wallet(cursor, u_id, salary)
                 cursor.execute(
                     """
                     UPDATE company_paychecks
