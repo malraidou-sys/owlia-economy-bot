@@ -3,7 +3,7 @@ import datetime
 import discord
 from discord import app_commands
 from discord.ext import commands
-from database import get_db, get_user_managed_parties, get_wallet_balances, set_wallet_balances
+from database import adjust_wallet, get_db, get_user_managed_parties, get_wallet_balances, set_wallet_balances
 from views import TreasuryPartySelect, HistoryView
 from safety import safety_wrapper, financial_safety, InputValidator
 from utils.errors import SmartErrorMessages
@@ -704,12 +704,7 @@ class EconomyCog(commands.Cog):
         
         with get_db() as conn:
             cursor = conn.cursor()
-            cursor.execute(
-                "SELECT balance FROM users WHERE user_id = ?",
-                (interaction.user.id,),
-            )
-            row = cursor.fetchone()
-            user_bal = row["balance"] if row else 0.0
+            user_bal, _ = get_wallet_balances(cursor, interaction.user.id)
 
             if user_bal < 1.0:
                 await interaction.followup.send(
@@ -738,18 +733,15 @@ class EconomyCog(commands.Cog):
                 )
                 return
 
-            cursor.execute(
-                "UPDATE users SET balance = balance - 1.0 WHERE user_id = ?",
-                (interaction.user.id,),
-            )
+            adjust_wallet(cursor, interaction.user.id, -1)
             
             # Log transaction
             cursor.execute(
                 """
-                INSERT INTO transaction_log (user_id, transaction_type, amount, description, party_id)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO transaction_log (user_id, transaction_type, amount, amount_exact, description, party_id)
+                VALUES (?, ?, 0, '-1', ?, ?)
                 """,
-                (interaction.user.id, "paid_message", -1.0, f"Paid message: {message_text[:50]}...", None)
+                (interaction.user.id, "paid_message", f"Paid message: {message_text[:50]}...", None)
             )
             conn.commit()
 
