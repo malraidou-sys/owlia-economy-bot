@@ -999,10 +999,8 @@ class CompanyCog(commands.Cog):
             # Calculate total owed with interest
             total_owed = loan["amount"] + (loan["amount"] * loan["interest_rate"] / 100)
 
-            # Check user balance
-            cursor.execute("SELECT balance FROM users WHERE user_id = ?", (interaction.user.id,))
-            user_row = cursor.fetchone()
-            balance = user_row["balance"] if user_row else 0.0
+            # Check exact wallet balance
+            balance, _ = get_wallet_balances(cursor, interaction.user.id)
 
             if balance < total_owed:
                 await interaction.response.send_message(
@@ -1204,12 +1202,7 @@ class CompanyCog(commands.Cog):
                 total_owed = loan["amount"] + (
                     loan["amount"] * loan["interest_rate"] / 100
                 )
-                cursor.execute(
-                    "SELECT balance FROM users WHERE user_id = ?",
-                    (loan["user_id"],),
-                )
-                user_row = cursor.fetchone()
-                balance = user_row["balance"] if user_row else 0.0
+                balance, _ = get_wallet_balances(cursor, loan["user_id"])
 
                 if balance >= total_owed:
                     cursor.execute(
@@ -1222,14 +1215,9 @@ class CompanyCog(commands.Cog):
                     if cursor.rowcount != 1:
                         continue
 
-                    cursor.execute(
-                        """
-                        UPDATE users SET balance = balance - ?
-                        WHERE user_id = ? AND balance >= ?
-                        """,
-                        (total_owed, loan["user_id"], total_owed),
-                    )
-                    if cursor.rowcount != 1:
+                    try:
+                        adjust_wallet(cursor, loan["user_id"], -total_owed)
+                    except ValueError:
                         cursor.execute(
                             "UPDATE loan_requests SET status = 'APPROVED' WHERE request_id = ?",
                             (loan["request_id"],),
@@ -1368,7 +1356,7 @@ class CompanyCog(commands.Cog):
         with get_db() as conn:
             cursor = conn.cursor()
             cursor.execute("BEGIN IMMEDIATE")
-            cursor.execute("SELECT balance, debt FROM users WHERE user_id = ?", (interaction.user.id,))
+            cursor.execute("SELECT debt FROM users WHERE user_id = ?", (interaction.user.id,))
             user_row = cursor.fetchone()
             
             if not user_row:
@@ -1376,7 +1364,7 @@ class CompanyCog(commands.Cog):
                 await interaction.followup.send("❌ User not found.")
                 return
 
-            balance = user_row["balance"] or 0.0
+            balance, _ = get_wallet_balances(cursor, interaction.user.id)
             debt = user_row["debt"] or 0.0
 
             if debt <= 0:
@@ -1394,9 +1382,10 @@ class CompanyCog(commands.Cog):
 
             # Pay toward debt
             payment = min(amount, debt)
+            adjust_wallet(cursor, interaction.user.id, -payment)
             cursor.execute(
-                "UPDATE users SET balance = balance - ?, debt = debt - ? WHERE user_id = ?",
-                (payment, payment, interaction.user.id)
+                "UPDATE users SET debt = debt - ? WHERE user_id = ?",
+                (payment, interaction.user.id),
             )
             
             # Log transaction
