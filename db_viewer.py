@@ -570,7 +570,29 @@ HTML_TEMPLATE = """
         }
     }
 
-    function formatCurrency(v) { return '
+    function formatCurrency(v) { return String.fromCharCode(36) + Number(v).toFixed(2); }
+    function formatExactMoney(value) {
+        let raw = String(value ?? '0').trim();
+        if (!/^-?\d+(?:\.\d+)?$/.test(raw)) return String.fromCharCode(36) + raw;
+        const negative = raw.startsWith('-');
+        if (negative) raw = raw.slice(1);
+        const parts = raw.split('.');
+        const whole = (parts[0] || '0').replace(/^0+(?=\d)/, '');
+        const fraction = parts[1] || '';
+        const sign = negative ? '-' : '';
+        const dollar = String.fromCharCode(36);
+        if (whole.length <= 3) return sign + dollar + whole + (fraction ? '.' + fraction : '');
+        const exponent = whole.length - 1;
+        const suffixes = ['', 'K', 'M', 'B', 'T', 'QI', 'QA', 'SX', 'SP', 'OC', 'NO'];
+        const group = Math.floor(exponent / 3);
+        const scaledDigits = whole.length - group * 3;
+        const lead = whole.slice(0, scaledDigits);
+        const decimals = (whole.slice(scaledDigits) + fraction + '00').slice(0, 2);
+        if (group >= suffixes.length) return sign + dollar + whole[0] + '.' + (whole.slice(1, 3) + '00').slice(0, 2) + 'e' + exponent;
+        return sign + dollar + lead + '.' + decimals + suffixes[group];
+    }
+    function formatNumber(v) { return Number(v).toLocaleString(); }
+
     function formatDate(d) { 
         if (!d) return '-';
         try { return new Date(d).toLocaleString(); } catch(e) { return d; }
