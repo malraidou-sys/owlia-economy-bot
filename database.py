@@ -1018,27 +1018,16 @@ async def execute_trade(
     # A BUY order has already escrowed its original limit-price amount.
     # A SELL order requires the accepting buyer to pay at execution time.
     if order_type == "SELL":
-        cursor.execute(
-            "UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
-            (total_cost, buyer_id, total_cost),
-        )
-        if cursor.rowcount != 1:
-            raise ValueError("Buyer no longer has enough funds.")
+        try:
+            adjust_wallet(cursor, buyer_id, -total_cost)
+        except ValueError as exc:
+            raise ValueError("Buyer no longer has enough funds.") from exc
     else:
         difference = original_cost - total_cost
-        if difference > 0:
-            cursor.execute(
-                "UPDATE users SET balance = balance + ? WHERE user_id = ?",
-                (difference, buyer_id),
-            )
-        elif difference < 0:
-            extra = -difference
-            cursor.execute(
-                "UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
-                (extra, buyer_id, extra),
-            )
-            if cursor.rowcount != 1:
-                raise ValueError("Buyer no longer has enough funds to cover the counter price.")
+        try:
+            adjust_wallet(cursor, buyer_id, difference)
+        except ValueError as exc:
+            raise ValueError("Buyer no longer has enough funds to cover the counter price.") from exc
 
     # SELL orders escrow their shares when the listing is created.
     # BUY orders do not escrow seller shares, so validate and debit them here.
@@ -1060,13 +1049,10 @@ async def execute_trade(
         (buyer_id, party_id, shares),
     )
     cursor.execute(
-        """
-        INSERT INTO users (user_id, balance, message_count, premium_credits)
-        VALUES (?, ?, 0, 0)
-        ON CONFLICT(user_id) DO UPDATE SET balance = balance + excluded.balance
-        """,
-        (seller_id, total_cost),
+        "INSERT OR IGNORE INTO users (user_id, balance, message_count, premium_credits) VALUES (?, 0, 0, 0)",
+        (seller_id,),
     )
+    adjust_wallet(cursor, seller_id, total_cost)
 
     treasury_shift = (trade_price - standard_price) * shares
     new_treasury = max(0.0, float(party["treasury"]) + treasury_shift)
