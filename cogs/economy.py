@@ -194,6 +194,115 @@ class EconomyCog(commands.Cog):
         await interaction.response.send_modal(modal)
 
     @app_commands.command(
+        name="account",
+        description="View your exact wallet and savings balances.",
+    )
+    @safety_wrapper("default")
+    async def account(self, interaction: discord.Interaction):
+        with get_db() as conn:
+            wallet, savings = get_wallet_balances(conn.cursor(), interaction.user.id)
+        embed = discord.Embed(
+            title=f"{interaction.user.display_name}'s Account",
+            color=discord.Color.blurple(),
+        )
+        embed.add_field(name="Wallet", value=format_money(wallet), inline=True)
+        embed.add_field(name="Savings", value=format_money(savings), inline=True)
+        embed.add_field(name="Total", value=format_money(wallet + savings), inline=False)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    async def _move_wallet_funds(self, interaction, raw_amount: str, *, to_savings: bool):
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE")
+            wallet, savings = get_wallet_balances(cursor, interaction.user.id)
+            source = wallet if to_savings else savings
+            keyword = raw_amount.strip().lower()
+            if keyword in {"all", "كامل", "كل"}:
+                amount = source
+            elif keyword in {"half", "نص"}:
+                amount = source / 2
+            elif keyword in {"quarter", "ربع"}:
+                amount = source / 4
+            else:
+                try:
+                    amount = parse_money(raw_amount, allow_zero=False)
+                except MoneyError:
+                    conn.rollback()
+                    await interaction.response.send_message(
+                        "❌ Invalid amount. Use a number, 1.5M, 3T, 2NO, all, half, or quarter.",
+                        ephemeral=True,
+                    )
+                    return
+
+            if amount <= 0:
+                conn.rollback()
+                await interaction.response.send_message(
+                    "❌ There are no available funds to move.",
+                    ephemeral=True,
+                )
+                return
+            if amount > source:
+                conn.rollback()
+                await interaction.response.send_message(
+                    f"❌ Available balance: {format_money(source)}.",
+                    ephemeral=True,
+                )
+                return
+
+            if to_savings:
+                set_wallet_balances(
+                    cursor,
+                    interaction.user.id,
+                    wallet=wallet - amount,
+                    savings=savings + amount,
+                )
+                tx_type = "deposit"
+                message = f"Moved {format_money(amount)} from wallet to savings."
+            else:
+                set_wallet_balances(
+                    cursor,
+                    interaction.user.id,
+                    wallet=wallet + amount,
+                    savings=savings - amount,
+                )
+                tx_type = "withdraw"
+                message = f"Moved {format_money(amount)} from savings to wallet."
+
+            cursor.execute(
+                """
+                INSERT INTO transaction_log
+                (user_id, transaction_type, amount, amount_exact, description, party_id)
+                VALUES (?, ?, 0, ?, ?, NULL)
+                """,
+                (
+                    interaction.user.id,
+                    tx_type,
+                    format(amount, "f"),
+                    message,
+                ),
+            )
+
+        await interaction.response.send_message(f"✅ {message}", ephemeral=True)
+
+    @app_commands.command(
+        name="deposit",
+        description="Move money from your wallet into savings.",
+    )
+    @app_commands.describe(amount="Amount, all, half, or quarter")
+    @safety_wrapper("financial")
+    async def deposit(self, interaction: discord.Interaction, amount: str):
+        await self._move_wallet_funds(interaction, amount, to_savings=True)
+
+    @app_commands.command(
+        name="withdraw",
+        description="Move money from savings into your wallet.",
+    )
+    @app_commands.describe(amount="Amount, all, half, or quarter")
+    @safety_wrapper("financial")
+    async def withdraw(self, interaction: discord.Interaction, amount: str):
+        await self._move_wallet_funds(interaction, amount, to_savings=False)
+
+    @app_commands.command(
         name="messages",
         description="📊 Check your total message count and party contribution stats."
     )
