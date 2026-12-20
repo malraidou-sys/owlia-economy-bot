@@ -129,6 +129,11 @@ def init_db():
         paycheck_columns = [col["name"] for col in cursor.fetchall()]
         if "last_paid_at" not in paycheck_columns:
             cursor.execute("ALTER TABLE company_paychecks ADD COLUMN last_paid_at TIMESTAMP")
+            # Existing schedules may have been paid by the old 60-second loop.
+            # Start their new six-hour interval at migration time.
+            cursor.execute(
+                "UPDATE company_paychecks SET last_paid_at = CURRENT_TIMESTAMP WHERE last_paid_at IS NULL"
+            )
 
         cursor.execute(
             """
