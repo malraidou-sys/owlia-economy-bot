@@ -189,6 +189,7 @@ class RewardsCog(commands.Cog):
             can_claim, remaining = self._check_cooldown(last_claim, cooldown_hours)
             
             if not can_claim:
+                conn.rollback()
                 time_str = self._format_time_remaining(remaining)
                 reward_names = {
                     "last_daily": "Daily",
