@@ -1188,7 +1188,18 @@ def set_wallet_balances(cursor, user_id: int, *, wallet=None, savings=None):
                     """,
                     (user_id, legacy_value),
                 )
+            else:
+                cursor.execute(
+                    """
+                    INSERT OR IGNORE INTO users (user_id, balance, message_count, premium_credits)
+                    VALUES (?, 0, 0, 0)
+                    """,
+                    (user_id,),
+                )
         except (OverflowError, ValueError):
-            pass
+            cursor.execute(
+                "INSERT OR IGNORE INTO users (user_id, balance, message_count, premium_credits) VALUES (?, 0, 0, 0)",
+                (user_id,),
+            )
     finally:
         cursor.execute("SELECT set_wallet_sync_suppressed(0)")
