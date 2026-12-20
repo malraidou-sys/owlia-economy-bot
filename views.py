@@ -9,6 +9,7 @@ import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
 import discord
 from database import get_db, execute_trade, get_user_share_weight, get_order_remaining_shares
+from money import format_money, money_from_db
 
 
 class CompanyVoteView(discord.ui.View):
@@ -1647,9 +1648,10 @@ class HistoryView(discord.ui.View):
             emoji = emoji_map.get(tx["transaction_type"], "📊")
             
             # Format amount with sign
-            amount = tx["amount"]
+            exact_amount = tx["amount_exact"] if "amount_exact" in tx.keys() else None
+            amount = money_from_db(exact_amount if exact_amount is not None else tx["amount"])
             sign = "+" if amount > 0 else ""
-            amount_str = f"{sign}${amount:.2f}" if amount != 0 else "$0.00"
+            amount_str = f"{sign}{format_money(abs(amount))}" if amount != 0 else "$0"
             
             # Parse timestamp
             try:
