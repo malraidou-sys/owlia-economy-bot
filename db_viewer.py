@@ -10,12 +10,12 @@ import sqlite3
 import datetime
 import asyncio
 from aiohttp import web
-from aiohttp import web
 from typing import Dict, List, Any
 import os
 
 DB_NAME = "server_economy.db"
-API_PORT = 5900
+API_PORT = int(os.getenv("DASHBOARD_PORT", "5900"))
+DASHBOARD_HOST = "127.0.0.1"  # Private dashboard: never expose account data publicly
 
 
 def get_db():
@@ -39,6 +39,11 @@ def dict_from_row(row) -> Dict:
                 value = str(value)
         result[key] = value
     return result
+
+
+def quote_identifier(identifier: str) -> str:
+    """Safely quote a SQLite identifier obtained from sqlite_master."""
+    return '"' + identifier.replace('"', '""') + '"'
 
 
 def fetch_all_as_dict(cursor, query: str, params: tuple = ()) -> List[Dict]:
@@ -72,7 +77,7 @@ def get_all_data() -> Dict:
                 continue
             
             try:
-                rows = fetch_all_as_dict(cursor, f"SELECT * FROM {table_name}")
+                rows = fetch_all_as_dict(cursor, f"SELECT * FROM {quote_identifier(table_name)}")
                 data["tables"][table_name] = rows
             except Exception as e:
                 data["tables"][table_name] = {"error": str(e)}
@@ -917,11 +922,8 @@ HTML_TEMPLATE = """
 
 # ─── HTTP HANDLERS ──────────────────────────────────────────────
 
-CORS_HEADERS = {
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Headers": "Content-Type, Accept",
-    "Access-Control-Allow-Methods": "GET, OPTIONS"
-}
+# The dashboard is same-origin and local-only; do not expose private account data via CORS.
+CORS_HEADERS = {}
 
 
 async def handle_options(request):
@@ -1038,7 +1040,7 @@ async def handle_table(request):
                     status=404,
                     headers=CORS_HEADERS
                 )
-            data = fetch_all_as_dict(cursor, f"SELECT * FROM {table_name}")
+            data = fetch_all_as_dict(cursor, f"SELECT * FROM {quote_identifier(table_name)}")
         return web.json_response(
             {"table": table_name, "data": data},
             headers=CORS_HEADERS
@@ -1069,13 +1071,13 @@ async def start_dashboard_server():
     
     runner = web.AppRunner(app)
     await runner.setup()
-    site = web.TCPSite(runner, '0.0.0.0', API_PORT)
+    site = web.TCPSite(runner, DASHBOARD_HOST, API_PORT)
     await site.start()
     
     print(f"\n{'='*60}")
     print(f"🗄️  ECONOMY DB DASHBOARD")
     print(f"{'='*60}")
-    print(f"📍 URL: http://localhost:{API_PORT}")
+    print(f"📍 Local URL: http://127.0.0.1:{API_PORT}")
     print(f"📁 Database: {DB_NAME}")
     print(f"📊 Features:")
     print(f"   • Interactive stock charts with price history")
