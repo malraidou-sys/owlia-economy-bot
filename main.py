@@ -399,7 +399,8 @@ class EconomyBot(commands.Bot):
             }, headers=headers)
             
         except Exception as e:
-            return web.json_response({"error": str(e)}, status=500, headers=headers)
+            print(f"Stock history API error: {e}")
+            return web.json_response({"error": "Internal server error"}, status=500, headers=headers)
 
 
 bot = EconomyBot()
