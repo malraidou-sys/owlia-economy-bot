@@ -1,79 +1,83 @@
 import asyncio
 import datetime
+from decimal import Decimal
 import discord
 from discord import app_commands
 from discord.ext import commands
-from database import get_db, get_user_managed_parties
+from database import adjust_wallet, get_db, get_user_managed_parties, get_wallet_balances, set_wallet_balances
 from views import TreasuryPartySelect, HistoryView
 from safety import safety_wrapper, financial_safety, InputValidator
 from utils.errors import SmartErrorMessages
 from cogs.modals import ConfirmTransactionModal
+from money import MoneyError, add_money, add_signed_money, divide_money, format_money, parse_money, subtract_money
 
 
 class EconomyCog(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
+        self._bid_lock = asyncio.Lock()
 
     async def conclude_bidding_war(self, guild_id: int):
-        bid_state = self.bot.ACTIVE_BIDS.get(guild_id)
-        if not bid_state:
-            return
+        async with self._bid_lock:
+            bid_state = self.bot.ACTIVE_BIDS.get(guild_id)
+            if not bid_state:
+                return
 
-        winning_party_id = bid_state["party_id"]
-        winning_bid = bid_state["amount"]
-        guild = self.bot.get_guild(guild_id)
+            winning_party_id = bid_state["party_id"]
+            winning_bid = bid_state["amount"]
+            guild = self.bot.get_guild(guild_id)
 
-        with get_db() as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT * FROM parties WHERE party_id = ?", (winning_party_id,)
-            )
-            party = cursor.fetchone()
-            cursor.execute(
-                "SELECT paid_channel_id, bids_channel_id FROM guild_config WHERE guild_id = ?",
-                (guild_id,),
-            )
-            cfg = cursor.fetchone()
+            with get_db() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT * FROM parties WHERE party_id = ?", (winning_party_id,)
+                )
+                party = cursor.fetchone()
+                cursor.execute(
+                    "SELECT paid_channel_id, bids_channel_id FROM guild_config WHERE guild_id = ?",
+                    (guild_id,),
+                )
+                cfg = cursor.fetchone()
 
-        if party and cfg and cfg["paid_channel_id"]:
-            ads_channel = guild.get_channel(cfg["paid_channel_id"])
-            bids_channel = guild.get_channel(cfg["bids_channel_id"])
-            party_role = (
-                guild.get_role(int(party["role_id"])) if party["role_id"] else None
-            )
-
-            if bids_channel:
-                await bids_channel.send(
-                    f"🏆 **BIDDING WAR CONCLUDED!**\n**{party['name']}** won the bid with **${winning_bid:.2f}**! Advertising channel locked for 5 minutes."
+            if party and cfg and cfg["paid_channel_id"]:
+                ads_channel = guild.get_channel(cfg["paid_channel_id"])
+                bids_channel = guild.get_channel(cfg["bids_channel_id"])
+                party_role = (
+                    guild.get_role(int(party["role_id"])) if party["role_id"] else None
                 )
 
-            if ads_channel and party_role:
-                await ads_channel.set_permissions(
-                    guild.default_role, send_messages=False, view_channel=True
-                )
-                await ads_channel.set_permissions(
-                    party_role, send_messages=True, view_channel=True
-                )
-                await ads_channel.send(
-                    f"🔒 Channel reserved for **{party['name']}** ({party_role.mention}) for the next 5 minutes!"
-                )
-
-                async def reset_channel():
-                    await asyncio.sleep(300)
-                    await ads_channel.set_permissions(
-                        party_role, overwrite=None
+                if bids_channel:
+                    await bids_channel.send(
+                        f"🏆 **BIDDING WAR CONCLUDED!**\n**{party['name']}** won the bid with **${winning_bid:.2f}**! Advertising channel locked for 5 minutes."
                     )
+
+                if ads_channel and party_role:
                     await ads_channel.set_permissions(
                         guild.default_role, send_messages=False, view_channel=True
                     )
+                    await ads_channel.set_permissions(
+                        party_role, send_messages=True, view_channel=True
+                    )
                     await ads_channel.send(
-                        "🔓 Paid channel reservation has expired."
+                        f"🔒 Channel reserved for **{party['name']}** ({party_role.mention}) for the next 5 minutes!"
                     )
 
-                self.bot.loop.create_task(reset_channel())
+                    async def reset_channel():
+                        await asyncio.sleep(300)
+                        await ads_channel.set_permissions(
+                            party_role, overwrite=None
+                        )
+                        await ads_channel.set_permissions(
+                            guild.default_role, send_messages=False, view_channel=True
+                        )
+                        await ads_channel.send(
+                            "🔓 Paid channel reservation has expired."
+                        )
 
-        self.bot.ACTIVE_BIDS.pop(guild_id, None)
+                    self.bot.loop.create_task(reset_channel())
+
+            self.bot.ACTIVE_BIDS.pop(guild_id, None)
 
     @app_commands.command(
         name="pay",
@@ -84,26 +88,18 @@ class EconomyCog(commands.Cog):
         amount="Amount to send"
     )
     @safety_wrapper("financial")
-    @financial_safety(required_balance=True)
     async def pay(
         self,
         interaction: discord.Interaction,
         target: discord.User,
-        amount: float
+        amount: str
     ):
-        # Safety: Validate amount
-        valid, msg = InputValidator.validate_amount(amount, allow_zero=False)
-        if not valid:
+        try:
+            amount = parse_money(amount, allow_zero=False)
+        except MoneyError:
             await interaction.response.send_message(
-                SmartErrorMessages.invalid_amount(amount),
-                ephemeral=True
-            )
-            return
-
-        if amount <= 0:
-            await interaction.response.send_message(
-                SmartErrorMessages.invalid_amount(amount),
-                ephemeral=True
+                "❌ Invalid amount. Use values like `250`, `1.5M`, `3T`, or `2NO`.",
+                ephemeral=True,
             )
             return
 
@@ -123,17 +119,12 @@ class EconomyCog(commands.Cog):
 
         with get_db() as conn:
             cursor = conn.cursor()
-            cursor.execute(
-                "SELECT balance FROM users WHERE user_id = ?",
-                (interaction.user.id,)
-            )
-            sender_row = cursor.fetchone()
-            sender_bal = sender_row["balance"] if sender_row else 0.0
+            sender_bal, _ = get_wallet_balances(cursor, interaction.user.id)
 
             if sender_bal < amount:
                 await interaction.response.send_message(
-                    SmartErrorMessages.insufficient_funds(sender_bal, amount, "pay"),
-                    ephemeral=True
+                    f"❌ Insufficient funds. Wallet: {format_money(sender_bal)} | Required: {format_money(amount)}.",
+                    ephemeral=True,
                 )
                 return
 
@@ -141,45 +132,54 @@ class EconomyCog(commands.Cog):
         async def execute_payment(modal_interaction: discord.Interaction):
             with get_db() as conn:
                 cursor = conn.cursor()
-                
-                cursor.execute(
-                    "UPDATE users SET balance = balance - ? WHERE user_id = ?",
-                    (amount, interaction.user.id)
-                )
+                cursor.execute("BEGIN IMMEDIATE")
 
-                cursor.execute(
-                    """
-                    INSERT INTO users (user_id, balance, message_count, premium_credits) VALUES (?, ?, 0, 0)
-                    ON CONFLICT(user_id) DO UPDATE SET balance = balance + ?
-                """,
-                    (target.id, amount, amount)
+                sender_wallet, sender_savings = get_wallet_balances(cursor, interaction.user.id)
+                target_wallet, target_savings = get_wallet_balances(cursor, target.id)
+                if sender_wallet < amount:
+                    conn.rollback()
+                    await modal_interaction.response.send_message(
+                        "❌ Your balance changed and is no longer sufficient for this payment.",
+                        ephemeral=True,
+                    )
+                    return
+
+                set_wallet_balances(
+                    cursor,
+                    interaction.user.id,
+                    wallet=subtract_money(sender_wallet, amount),
+                )
+                set_wallet_balances(
+                    cursor,
+                    target.id,
+                    wallet=add_money(target_wallet, amount),
                 )
                 
                 # Log transaction
                 cursor.execute(
                     """
-                    INSERT INTO transaction_log (user_id, transaction_type, amount, description, party_id)
-                    VALUES (?, ?, ?, ?, ?)
+                    INSERT INTO transaction_log (user_id, transaction_type, amount, amount_exact, description, party_id)
+                    VALUES (?, ?, 0, ?, ?, ?)
                     """,
-                    (interaction.user.id, "pay", -amount, f"Payment to {target.display_name}", None)
+                    (interaction.user.id, "pay", "-" + format(amount, "f"), f"Payment to {target.display_name}", None)
                 )
                 cursor.execute(
                     """
-                    INSERT INTO transaction_log (user_id, transaction_type, amount, description, party_id)
-                    VALUES (?, ?, ?, ?, ?)
+                    INSERT INTO transaction_log (user_id, transaction_type, amount, amount_exact, description, party_id)
+                    VALUES (?, ?, 0, ?, ?, ?)
                     """,
-                    (target.id, "pay", amount, f"Payment from {interaction.user.display_name}", None)
+                    (target.id, "pay", format(amount, "f"), f"Payment from {interaction.user.display_name}", None)
                 )
                 conn.commit()
 
             await modal_interaction.response.send_message(
-                f"✅ Successfully sent **${amount:.2f}** to {target.mention}!",
+                f"✅ Successfully sent **{format_money(amount)}** to {target.mention}!",
                 ephemeral=True
             )
 
             try:
                 await target.send(
-                    f"💸 **{interaction.user.display_name}** sent you **${amount:.2f}**!"
+                    f"💸 **{interaction.user.display_name}** sent you **{format_money(amount)}**!"
                 )
             except discord.Forbidden:
                 pass
@@ -192,6 +192,115 @@ class EconomyCog(commands.Cog):
             "pay"
         )
         await interaction.response.send_modal(modal)
+
+    @app_commands.command(
+        name="account",
+        description="View your exact wallet and savings balances.",
+    )
+    @safety_wrapper("default")
+    async def account(self, interaction: discord.Interaction):
+        with get_db() as conn:
+            wallet, savings = get_wallet_balances(conn.cursor(), interaction.user.id)
+        embed = discord.Embed(
+            title=f"{interaction.user.display_name}'s Account",
+            color=discord.Color.blurple(),
+        )
+        embed.add_field(name="Wallet", value=format_money(wallet), inline=True)
+        embed.add_field(name="Savings", value=format_money(savings), inline=True)
+        embed.add_field(name="Total", value=format_money(add_money(wallet, savings)), inline=False)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    async def _move_wallet_funds(self, interaction, raw_amount: str, *, to_savings: bool):
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE")
+            wallet, savings = get_wallet_balances(cursor, interaction.user.id)
+            source = wallet if to_savings else savings
+            keyword = raw_amount.strip().lower()
+            if keyword in {"all", "كامل", "كل"}:
+                amount = source
+            elif keyword in {"half", "نص"}:
+                amount = divide_money(source, 2)
+            elif keyword in {"quarter", "ربع"}:
+                amount = divide_money(source, 4)
+            else:
+                try:
+                    amount = parse_money(raw_amount, allow_zero=False)
+                except MoneyError:
+                    conn.rollback()
+                    await interaction.response.send_message(
+                        "❌ Invalid amount. Use a number, 1.5M, 3T, 2NO, all, half, or quarter.",
+                        ephemeral=True,
+                    )
+                    return
+
+            if amount <= 0:
+                conn.rollback()
+                await interaction.response.send_message(
+                    "❌ There are no available funds to move.",
+                    ephemeral=True,
+                )
+                return
+            if amount > source:
+                conn.rollback()
+                await interaction.response.send_message(
+                    f"❌ Available balance: {format_money(source)}.",
+                    ephemeral=True,
+                )
+                return
+
+            if to_savings:
+                set_wallet_balances(
+                    cursor,
+                    interaction.user.id,
+                    wallet=subtract_money(wallet, amount),
+                    savings=add_money(savings, amount),
+                )
+                tx_type = "deposit"
+                message = f"Moved {format_money(amount)} from wallet to savings."
+            else:
+                set_wallet_balances(
+                    cursor,
+                    interaction.user.id,
+                    wallet=add_money(wallet, amount),
+                    savings=subtract_money(savings, amount),
+                )
+                tx_type = "withdraw"
+                message = f"Moved {format_money(amount)} from savings to wallet."
+
+            cursor.execute(
+                """
+                INSERT INTO transaction_log
+                (user_id, transaction_type, amount, amount_exact, description, party_id)
+                VALUES (?, ?, 0, ?, ?, NULL)
+                """,
+                (
+                    interaction.user.id,
+                    tx_type,
+                    format(amount, "f"),
+                    message,
+                ),
+            )
+
+        await interaction.response.send_message(f"✅ {message}", ephemeral=True)
+
+    @app_commands.command(
+        name="deposit",
+        description="Move money from your wallet into savings.",
+    )
+    @app_commands.describe(amount="Amount, all, half, or quarter")
+    @safety_wrapper("financial")
+    async def deposit(self, interaction: discord.Interaction, amount: str):
+        await self._move_wallet_funds(interaction, amount, to_savings=True)
+
+    @app_commands.command(
+        name="withdraw",
+        description="Move money from savings into your wallet.",
+    )
+    @app_commands.describe(amount="Amount, all, half, or quarter")
+    @safety_wrapper("financial")
+    async def withdraw(self, interaction: discord.Interaction, amount: str):
+        await self._move_wallet_funds(interaction, amount, to_savings=False)
 
     @app_commands.command(
         name="messages",
@@ -299,25 +408,23 @@ class EconomyCog(commands.Cog):
         target: discord.User,
         amount: float,
     ):
-        await interaction.response.defer(ephemeral=True)
-        
         # Safety: Validate party_id
         valid, msg = InputValidator.validate_party_id(party_id)
         if not valid:
-            await interaction.followup.send(f"❌ {msg}", ephemeral=True)
+            await interaction.response.send_message(f"❌ {msg}", ephemeral=True)
             return
         
         # Safety: Validate amount
         valid, msg = InputValidator.validate_amount(amount, allow_zero=False)
         if not valid:
-            await interaction.followup.send(
+            await interaction.response.send_message(
                 SmartErrorMessages.invalid_amount(amount),
                 ephemeral=True
             )
             return
         
         if amount <= 0:
-            await interaction.followup.send(
+            await interaction.response.send_message(
                 SmartErrorMessages.invalid_amount(amount),
                 ephemeral=True
             )
@@ -330,14 +437,14 @@ class EconomyCog(commands.Cog):
         )
 
         if not party:
-            await interaction.followup.send(
+            await interaction.response.send_message(
                 f"❌ You do not manage entity `{clean_party_id}`.",
                 ephemeral=True
             )
             return
 
         if party["treasury"] < amount:
-            await interaction.followup.send(
+            await interaction.response.send_message(
                 SmartErrorMessages.insufficient_treasury(
                     party["treasury"], 
                     amount, 
@@ -351,17 +458,23 @@ class EconomyCog(commands.Cog):
         async def execute_treasury_spend(modal_interaction: discord.Interaction):
             with get_db() as conn:
                 cursor = conn.cursor()
+                cursor.execute("BEGIN IMMEDIATE")
                 cursor.execute(
-                    "UPDATE parties SET treasury = treasury - ? WHERE party_id = ?",
-                    (amount, clean_party_id),
+                    "UPDATE parties SET treasury = treasury - ? WHERE party_id = ? AND treasury >= ?",
+                    (amount, clean_party_id, amount),
                 )
+                if cursor.rowcount != 1:
+                    conn.rollback()
+                    await modal_interaction.response.send_message(
+                        "❌ The entity treasury changed and no longer has enough funds.",
+                        ephemeral=True,
+                    )
+                    return
                 cursor.execute(
-                    """
-                    INSERT INTO users (user_id, balance, message_count, premium_credits) VALUES (?, ?, 0, 0)
-                    ON CONFLICT(user_id) DO UPDATE SET balance = balance + ?
-                """,
-                    (target.id, amount, amount),
+                    "INSERT OR IGNORE INTO users (user_id, balance, message_count, premium_credits) VALUES (?, 0, 0, 0)",
+                    (target.id,),
                 )
+                adjust_wallet(cursor, target.id, amount)
                 
                 # Log transaction
                 cursor.execute(
@@ -392,7 +505,7 @@ class EconomyCog(commands.Cog):
             execute_treasury_spend,
             "treasury_spend"
         )
-        await interaction.followup.send_modal(modal)
+        await interaction.response.send_modal(modal)
 
     @app_commands.command(
         name="party_bid",
@@ -410,124 +523,166 @@ class EconomyCog(commands.Cog):
         party_id: str,
         bid_amount: float = 0.0,
     ):
-        await interaction.response.defer(ephemeral=True)
-        
-        # Safety: Validate party_id
-        valid, msg = InputValidator.validate_party_id(party_id)
-        if not valid:
-            await interaction.followup.send(f"❌ {msg}", ephemeral=True)
-            return
-        
-        # Safety: Validate bid amount
-        if bid_amount > 0:
-            valid, msg = InputValidator.validate_amount(bid_amount, allow_zero=False)
+        async with self._bid_lock:
+            await interaction.response.defer(ephemeral=True)
+            
+            # Safety: Validate party_id
+            valid, msg = InputValidator.validate_party_id(party_id)
+            if not valid:
+                await interaction.followup.send(f"❌ {msg}", ephemeral=True)
+                return
+            
+            # Zero selects the default opening bid; negative and non-finite bids are invalid.
+            valid, msg = InputValidator.validate_amount(bid_amount, allow_zero=True)
             if not valid:
                 await interaction.followup.send(
                     SmartErrorMessages.invalid_amount(bid_amount),
                     ephemeral=True
                 )
                 return
-        
-        guild_id = interaction.guild_id
-        clean_party_id = party_id.strip().lower()
+            
+            guild_id = interaction.guild_id
+            clean_party_id = party_id.strip().lower()
 
-        managed = get_user_managed_parties(interaction.user)
-        party = next(
-            (p for p in managed if p["party_id"] == clean_party_id), None
-        )
-
-        if not party:
-            await interaction.followup.send(
-                f"❌ You do not manage party `{clean_party_id}`.",
-                ephemeral=True
+            managed = get_user_managed_parties(interaction.user)
+            party = next(
+                (p for p in managed if p["party_id"] == clean_party_id), None
             )
-            return
 
-        with get_db() as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT MAX(treasury) as max_val FROM parties")
-            max_treasury = cursor.fetchone()["max_val"] or 50.0
-            cursor.execute(
-                "SELECT bids_channel_id FROM guild_config WHERE guild_id = ?",
-                (guild_id,),
-            )
-            bids_channel_id = cursor.fetchone()["bids_channel_id"]
-
-        min_start_bid = max_treasury / 6.0
-        current_bid = self.bot.ACTIVE_BIDS.get(guild_id)
-
-        if not current_bid:
-            offer = max(bid_amount, min_start_bid)
-        else:
-            if bid_amount <= current_bid["amount"]:
+            if not party:
                 await interaction.followup.send(
-                    f"❌ Counter-bid must be higher than current highest bid of **${current_bid['amount']:.2f}**.",
+                    f"❌ You do not manage party `{clean_party_id}`.",
                     ephemeral=True
                 )
                 return
-            offer = bid_amount
 
-        if party["treasury"] < offer:
+            with get_db() as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT MAX(treasury) as max_val FROM parties")
+                max_treasury = cursor.fetchone()["max_val"] or 50.0
+                cursor.execute(
+                    "SELECT bids_channel_id FROM guild_config WHERE guild_id = ?",
+                    (guild_id,),
+                )
+                bids_channel_id = cursor.fetchone()["bids_channel_id"]
+
+            min_start_bid = max_treasury / 6.0
+            current_bid = self.bot.ACTIVE_BIDS.get(guild_id)
+
+            if not current_bid:
+                offer = max(bid_amount, min_start_bid)
+            else:
+                if bid_amount <= current_bid["amount"]:
+                    await interaction.followup.send(
+                        f"❌ Counter-bid must be higher than current highest bid of **${current_bid['amount']:.2f}**.",
+                        ephemeral=True
+                    )
+                    return
+                offer = bid_amount
+
+            available_treasury = party["treasury"]
+            if current_bid and current_bid["party_id"] == clean_party_id:
+                available_treasury += current_bid["amount"]
+
+            if available_treasury < offer:
+                await interaction.followup.send(
+                    SmartErrorMessages.insufficient_treasury(
+                        available_treasury,
+                        offer,
+                        party["name"]
+                    ),
+                    ephemeral=True
+                )
+                return
+
+            with get_db() as conn:
+                cursor = conn.cursor()
+                cursor.execute("BEGIN IMMEDIATE")
+
+                # Refund the previous bidder before charging the new high bid.
+                if current_bid:
+                    cursor.execute(
+                        "UPDATE parties SET treasury = treasury + ? WHERE party_id = ?",
+                        (current_bid["amount"], current_bid["party_id"]),
+                    )
+                    if cursor.rowcount != 1:
+                        conn.rollback()
+                        await interaction.followup.send(
+                            "❌ The previous bid could not be settled. Please retry.",
+                            ephemeral=True,
+                        )
+                        return
+                    if current_bid.get("user_id"):
+                        cursor.execute(
+                            """
+                            INSERT INTO transaction_log
+                            (user_id, transaction_type, amount, description, party_id)
+                            VALUES (?, 'party_bid_refund', ?, ?, ?)
+                            """,
+                            (
+                                current_bid["user_id"],
+                                current_bid["amount"],
+                                "Previous bid refunded after being outbid",
+                                current_bid["party_id"],
+                            ),
+                        )
+
+                cursor.execute(
+                    "UPDATE parties SET treasury = treasury - ? WHERE party_id = ? AND treasury >= ?",
+                    (offer, clean_party_id, offer),
+                )
+                if cursor.rowcount != 1:
+                    conn.rollback()
+                    await interaction.followup.send(
+                        "❌ The party treasury changed and no longer has enough funds for this bid.",
+                        ephemeral=True,
+                    )
+                    return
+
+                # Log transaction
+                cursor.execute(
+                    """
+                    INSERT INTO transaction_log (user_id, transaction_type, amount, description, party_id)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (interaction.user.id, "party_bid", -offer, f"Bid for {party['name']}", clean_party_id)
+                )
+                conn.commit()
+
+            if current_bid and current_bid.get("task"):
+                current_bid["task"].cancel()
+
+            async def timer_task():
+                await asyncio.sleep(60)
+                await self.conclude_bidding_war(guild_id)
+
+            task = self.bot.loop.create_task(timer_task())
+            self.bot.ACTIVE_BIDS[guild_id] = {
+                "party_id": clean_party_id,
+                "user_id": interaction.user.id,
+                "amount": offer,
+                "task": task,
+            }
+
+            bids_channel = (
+                interaction.guild.get_channel(bids_channel_id)
+                if bids_channel_id
+                else None
+            )
+            if bids_channel:
+                if current_bid:
+                    await bids_channel.send(
+                        f"⚔️ **COUNTER BID!** **{party['name']}** raised the bid to **${offer:.2f}**! Counter-bid timer reset to 1 minute!"
+                    )
+                else:
+                    await bids_channel.send(
+                        f"📢 **NEW BID!** **{party['name']}** placed a starting bid of **${offer:.2f}** for the paid channel! 1 minute remaining for counter-offers!"
+                    )
+
             await interaction.followup.send(
-                SmartErrorMessages.insufficient_treasury(
-                    party["treasury"],
-                    offer,
-                    party["name"]
-                ),
+                f"✅ Placed bid of **${offer:.2f}** for **{party['name']}**.",
                 ephemeral=True
             )
-            return
-
-        with get_db() as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                "UPDATE parties SET treasury = treasury - ? WHERE party_id = ?",
-                (offer, clean_party_id),
-            )
-            
-            # Log transaction
-            cursor.execute(
-                """
-                INSERT INTO transaction_log (user_id, transaction_type, amount, description, party_id)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (interaction.user.id, "party_bid", -offer, f"Bid for {party['name']}", clean_party_id)
-            )
-            conn.commit()
-
-        if current_bid and current_bid.get("task"):
-            current_bid["task"].cancel()
-
-        async def timer_task():
-            await asyncio.sleep(60)
-            await self.conclude_bidding_war(guild_id)
-
-        task = self.bot.loop.create_task(timer_task())
-        self.bot.ACTIVE_BIDS[guild_id] = {
-            "party_id": clean_party_id,
-            "amount": offer,
-            "task": task,
-        }
-
-        bids_channel = (
-            interaction.guild.get_channel(bids_channel_id)
-            if bids_channel_id
-            else None
-        )
-        if bids_channel:
-            if current_bid:
-                await bids_channel.send(
-                    f"⚔️ **COUNTER BID!** **{party['name']}** raised the bid to **${offer:.2f}**! Counter-bid timer reset to 1 minute!"
-                )
-            else:
-                await bids_channel.send(
-                    f"📢 **NEW BID!** **{party['name']}** placed a starting bid of **${offer:.2f}** for the paid channel! 1 minute remaining for counter-offers!"
-                )
-
-        await interaction.followup.send(
-            f"✅ Placed bid of **${offer:.2f}** for **{party['name']}**.",
-            ephemeral=True
-        )
 
     @app_commands.command(
         name="paid_message",
@@ -548,12 +703,7 @@ class EconomyCog(commands.Cog):
         
         with get_db() as conn:
             cursor = conn.cursor()
-            cursor.execute(
-                "SELECT balance FROM users WHERE user_id = ?",
-                (interaction.user.id,),
-            )
-            row = cursor.fetchone()
-            user_bal = row["balance"] if row else 0.0
+            user_bal, _ = get_wallet_balances(cursor, interaction.user.id)
 
             if user_bal < 1.0:
                 await interaction.followup.send(
@@ -582,18 +732,15 @@ class EconomyCog(commands.Cog):
                 )
                 return
 
-            cursor.execute(
-                "UPDATE users SET balance = balance - 1.0 WHERE user_id = ?",
-                (interaction.user.id,),
-            )
+            adjust_wallet(cursor, interaction.user.id, -1)
             
             # Log transaction
             cursor.execute(
                 """
-                INSERT INTO transaction_log (user_id, transaction_type, amount, description, party_id)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO transaction_log (user_id, transaction_type, amount, amount_exact, description, party_id)
+                VALUES (?, ?, 0, '-1', ?, ?)
                 """,
-                (interaction.user.id, "paid_message", -1.0, f"Paid message: {message_text[:50]}...", None)
+                (interaction.user.id, "paid_message", f"Paid message: {message_text[:50]}...", None)
             )
             conn.commit()
 
@@ -644,7 +791,7 @@ class EconomyCog(commands.Cog):
                     )
                 return
             
-            balance = user_data["balance"] or 0.0
+            balance, savings = get_wallet_balances(cursor, target_user.id)
             debt = user_data["debt"] or 0.0
             message_count = user_data["message_count"] or 0
             
@@ -718,7 +865,15 @@ class EconomyCog(commands.Cog):
             pending_loans = cursor.fetchall()
         
         # Calculate net worth
-        net_worth = balance + total_stock_value - debt
+        net_worth = add_signed_money(
+            add_signed_money(balance, Decimal(str(total_stock_value))),
+            -Decimal(str(debt)),
+        )
+        net_worth_text = (
+            f"-{format_money(abs(net_worth))}"
+            if net_worth < 0
+            else format_money(net_worth)
+        )
         
         # Build the embed
         is_self = target_user.id == interaction.user.id
@@ -738,10 +893,11 @@ class EconomyCog(commands.Cog):
         embed.add_field(
             name="💰 Financial Summary",
             value=(
-                f"**Balance:** ${balance:.2f}\n"
+                f"**Wallet:** {format_money(balance)}\n"
+                f"**Savings:** {format_money(savings)}\n"
                 f"**Stock Value:** ${total_stock_value:.2f}\n"
                 f"**Debt:** ${debt:.2f}\n"
-                f"**Net Worth:** **${net_worth:.2f}**"
+                f"**Net Worth:** **{net_worth_text}**"
             ),
             inline=False
         )

@@ -5,6 +5,7 @@ Adds rate limiting, input validation, transaction safety, and audit logging
 """
 
 import time
+import math
 import hashlib
 import json
 from datetime import datetime, timedelta
@@ -217,8 +218,10 @@ class InputValidator:
         """Validate financial amount"""
         if not isinstance(amount, (int, float)):
             return False, "Amount must be a number"
-        
-        if amount < 0 and not allow_zero:
+        if not math.isfinite(amount):
+            return False, "Amount must be a finite number"
+
+        if amount < 0:
             return False, "Amount cannot be negative"
         
         if amount == 0 and not allow_zero:
@@ -237,7 +240,9 @@ class InputValidator:
         """Validate share count"""
         if not isinstance(shares, (int, float)):
             return False, "Shares must be a number"
-        
+        if not math.isfinite(shares):
+            return False, "Shares must be a finite number"
+
         if shares <= 0:
             return False, "Shares must be greater than zero"
         

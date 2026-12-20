@@ -10,12 +10,15 @@ import sqlite3
 import datetime
 import asyncio
 from aiohttp import web
-from aiohttp import web
+from dotenv import load_dotenv
 from typing import Dict, List, Any
 import os
 
+load_dotenv()
+
 DB_NAME = "server_economy.db"
-API_PORT = 5900
+API_PORT = int(os.getenv('DASHBOARD_PORT', '5900'))
+DASHBOARD_HOST = '127.0.0.1'
 
 
 def get_db():
@@ -39,6 +42,11 @@ def dict_from_row(row) -> Dict:
                 value = str(value)
         result[key] = value
     return result
+
+
+def quote_identifier(identifier: str) -> str:
+    """Safely quote a SQLite identifier obtained from sqlite_master."""
+    return '"' + identifier.replace('"', '""') + '"'
 
 
 def fetch_all_as_dict(cursor, query: str, params: tuple = ()) -> List[Dict]:
@@ -72,11 +80,22 @@ def get_all_data() -> Dict:
                 continue
             
             try:
-                rows = fetch_all_as_dict(cursor, f"SELECT * FROM {table_name}")
+                rows = fetch_all_as_dict(cursor, f"SELECT * FROM {quote_identifier(table_name)}")
                 data["tables"][table_name] = rows
             except Exception as e:
                 data["tables"][table_name] = {"error": str(e)}
-        
+
+        wallet_rows = data["tables"].get("wallet_accounts", [])
+        wallet_map = {
+            row["user_id"]: row
+            for row in wallet_rows
+            if isinstance(row, dict) and "user_id" in row
+        } if isinstance(wallet_rows, list) else {}
+        for user_row in data["tables"].get("users", []):
+            account = wallet_map.get(user_row.get("user_id"), {})
+            user_row["wallet_exact"] = account.get("wallet", str(user_row.get("balance", 0)))
+            user_row["savings_exact"] = account.get("savings", "0")
+
         return data
 
 
@@ -161,6 +180,8 @@ def get_user_data() -> List[Dict]:
             SELECT 
                 u.user_id,
                 u.balance,
+                COALESCE(wa.wallet, CAST(u.balance AS TEXT)) AS wallet_exact,
+                COALESCE(wa.savings, '0') AS savings_exact,
                 u.message_count,
                 u.debt,
                 u.last_daily,
@@ -170,7 +191,8 @@ def get_user_data() -> List[Dict]:
                 COALESCE(SUM(s.shares_owned), 0) as total_shares_owned
             FROM users u
             LEFT JOIN shares s ON u.user_id = s.user_id
-            GROUP BY u.user_id
+            LEFT JOIN wallet_accounts wa ON u.user_id = wa.user_id
+            GROUP BY u.user_id, wa.wallet, wa.savings
             ORDER BY u.balance DESC
         """)
         return [dict_from_row(row) for row in cursor.fetchall()]
@@ -215,9 +237,12 @@ def get_transaction_data() -> List[Dict]:
         cursor.execute("""
             SELECT 
                 tl.*,
-                u.balance as user_balance
+                u.balance as user_balance,
+                wa.wallet as user_wallet_exact,
+                wa.savings as user_savings_exact
             FROM transaction_log tl
             LEFT JOIN users u ON tl.user_id = u.user_id
+            LEFT JOIN wallet_accounts wa ON tl.user_id = wa.user_id
             ORDER BY tl.timestamp DESC
             LIMIT 200
         """)
@@ -551,8 +576,32 @@ HTML_TEMPLATE = """
         }
     }
 
-    function formatCurrency(v) { return '$' + Number(v).toFixed(2); }
+    function formatCurrency(v) { return String.fromCharCode(36) + Number(v).toFixed(2); }
+    function formatExactMoney(value) {
+        let raw = String(value ?? '0').trim();
+        if (!/^-?\d+(?:\.\d+)?$/.test(raw)) return String.fromCharCode(36) + raw;
+        const negative = raw.startsWith('-');
+        if (negative) raw = raw.slice(1);
+        const parts = raw.split('.');
+        const whole = (parts[0] || '0').replace(/^0+(?=\d)/, '');
+        const fraction = parts[1] || '';
+        const sign = negative ? '-' : '';
+        const dollar = String.fromCharCode(36);
+        if (whole.length <= 3) return sign + dollar + whole + (fraction ? '.' + fraction : '');
+        const exponent = whole.length - 1;
+        const suffixes = ['', 'K', 'M', 'B', 'T', 'QI', 'QA', 'SX', 'SP', 'OC', 'NO'];
+        const group = Math.floor(exponent / 3);
+        const scaledDigits = whole.length - group * 3;
+        const lead = whole.slice(0, scaledDigits);
+        const decimals = (whole.slice(scaledDigits) + fraction + '00').slice(0, 2);
+        if (group >= suffixes.length) return sign + dollar + whole[0] + '.' + (whole.slice(1, 3) + '00').slice(0, 2) + 'e' + exponent;
+        return sign + dollar + lead + '.' + decimals + suffixes[group];
+    }
     function formatNumber(v) { return Number(v).toLocaleString(); }
+    function exactAmountSign(transaction) {
+        const value = String(transaction.amount_exact ?? transaction.amount ?? '0');
+        return value.startsWith('-') ? -1 : (value === '0' || value === '0.0' ? 0 : 1);
+    }
     function formatDate(d) { 
         if (!d) return '-';
         try { return new Date(d).toLocaleString(); } catch(e) { return d; }
@@ -605,7 +654,7 @@ HTML_TEMPLATE = """
         tbody.innerHTML = sorted.map(u => `
             <tr>
                 <td><code>${u.user_id}</code></td>
-                <td><strong>${formatCurrency(u.balance)}</strong></td>
+                <td><strong>${formatExactMoney(u.wallet_exact ?? String(u.balance || 0))}</strong><br><small>Savings: ${formatExactMoney(u.savings_exact ?? '0')}</small></td>
                 <td>${u.message_count || 0}</td>
                 <td>${u.debt > 0 ? formatCurrency(u.debt) : '-'}</td>
                 <td>${(userShares[u.user_id] || 0).toFixed(2)}</td>
@@ -663,8 +712,8 @@ HTML_TEMPLATE = """
             <tr>
                 <td><code>#${t.log_id}</code></td>
                 <td><code>${t.user_id}</code></td>
-                <td><span class="badge ${t.amount > 0 ? 'green' : t.amount < 0 ? 'red' : 'gray'}">${t.transaction_type}</span></td>
-                <td>${t.amount !== 0 ? formatCurrency(t.amount) : '-'}</td>
+                <td><span class="badge ${exactAmountSign(t) > 0 ? 'green' : exactAmountSign(t) < 0 ? 'red' : 'gray'}">${t.transaction_type}</span></td>
+                <td>${t.amount_exact ? formatExactMoney(t.amount_exact) : (t.amount !== 0 ? formatCurrency(t.amount) : '-')}</td>
                 <td>${t.party_id || '-'}</td>
                 <td style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${t.description || ''}">${t.description || '-'}</td>
                 <td>${formatDate(t.timestamp)}</td>
@@ -917,11 +966,8 @@ HTML_TEMPLATE = """
 
 # ─── HTTP HANDLERS ──────────────────────────────────────────────
 
-CORS_HEADERS = {
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Headers": "Content-Type, Accept",
-    "Access-Control-Allow-Methods": "GET, OPTIONS"
-}
+# The dashboard is local-only and does not enable cross-origin access.
+CORS_HEADERS = {}
 
 
 async def handle_options(request):
@@ -1038,7 +1084,7 @@ async def handle_table(request):
                     status=404,
                     headers=CORS_HEADERS
                 )
-            data = fetch_all_as_dict(cursor, f"SELECT * FROM {table_name}")
+            data = fetch_all_as_dict(cursor, f"SELECT * FROM {quote_identifier(table_name)}")
         return web.json_response(
             {"table": table_name, "data": data},
             headers=CORS_HEADERS
@@ -1069,13 +1115,13 @@ async def start_dashboard_server():
     
     runner = web.AppRunner(app)
     await runner.setup()
-    site = web.TCPSite(runner, '0.0.0.0', API_PORT)
+    site = web.TCPSite(runner, DASHBOARD_HOST, API_PORT)
     await site.start()
     
     print(f"\n{'='*60}")
     print(f"🗄️  ECONOMY DB DASHBOARD")
     print(f"{'='*60}")
-    print(f"📍 URL: http://localhost:{API_PORT}")
+    print(f"📍 Local URL: http://127.0.0.1:{API_PORT}")
     print(f"📁 Database: {DB_NAME}")
     print(f"📊 Features:")
     print(f"   • Interactive stock charts with price history")

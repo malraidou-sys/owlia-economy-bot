@@ -1,7 +1,8 @@
 import discord
+import math
 from discord import app_commands
 from discord.ext import commands, tasks
-from database import get_db, get_user_managed_parties, is_company_shareholder, get_user_share_weight
+from database import adjust_wallet, get_db, get_user_managed_parties, get_wallet_balances, is_company_shareholder, get_user_share_weight, delete_entity_data
 import datetime
 from utils.errors import SmartErrorMessages
 from cogs.modals import ConfirmTransactionModal, ConfirmLoanRepaymentModal
@@ -91,7 +92,7 @@ class CompanyCog(commands.Cog):
             else:  # corporation
                 total_shares = 20.0
 
-        if total_shares <= 0:
+        if not math.isfinite(total_shares) or total_shares <= 0:
             await interaction.followup.send("❌ Total shares must be greater than zero.")
             return
 
@@ -184,7 +185,7 @@ class CompanyCog(commands.Cog):
         # DO NOT defer here - modals require response.send_modal()
         clean_id = company_id.strip().lower()
 
-        if amount <= 0:
+        if not math.isfinite(amount) or amount <= 0:
             await interaction.response.send_message(
                 SmartErrorMessages.invalid_amount(amount),
                 ephemeral=True
@@ -203,9 +204,7 @@ class CompanyCog(commands.Cog):
                 )
                 return
 
-            cursor.execute("SELECT balance FROM users WHERE user_id = ?", (interaction.user.id,))
-            u_row = cursor.fetchone()
-            bal = u_row["balance"] if u_row else 0.0
+            bal, _ = get_wallet_balances(cursor, interaction.user.id)
 
             if bal < amount:
                 await interaction.response.send_message(
@@ -218,13 +217,31 @@ class CompanyCog(commands.Cog):
         async def execute_investment(modal_interaction: discord.Interaction):
             with get_db() as conn:
                 cursor = conn.cursor()
-                
-                # Update user balance
-                cursor.execute("UPDATE users SET balance = balance - ? WHERE user_id = ?", (amount, interaction.user.id))
-                
-                # Update company treasury
-                cursor.execute("UPDATE parties SET treasury = treasury + ? WHERE party_id = ?", (amount, clean_id))
-                
+                cursor.execute("BEGIN IMMEDIATE")
+
+                # Revalidate both accounts at confirmation time.
+                live_wallet, _ = get_wallet_balances(cursor, interaction.user.id)
+                if live_wallet < amount:
+                    conn.rollback()
+                    await modal_interaction.response.send_message(
+                        "❌ Your balance changed and is no longer sufficient for this investment.",
+                        ephemeral=True,
+                    )
+                    return
+                adjust_wallet(cursor, interaction.user.id, -amount)
+
+                cursor.execute(
+                    "UPDATE parties SET treasury = treasury + ? WHERE party_id = ? AND is_company = 1",
+                    (amount, clean_id),
+                )
+                if cursor.rowcount != 1:
+                    conn.rollback()
+                    await modal_interaction.response.send_message(
+                        "❌ This company is no longer available.",
+                        ephemeral=True,
+                    )
+                    return
+
                 # Track investment
                 cursor.execute(
                     """
@@ -591,7 +608,7 @@ class CompanyCog(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         clean_id = company_id.strip().lower()
 
-        if amount <= 0:
+        if not math.isfinite(amount) or amount <= 0:
             await interaction.followup.send(
                 SmartErrorMessages.invalid_amount(amount),
                 ephemeral=True
@@ -602,13 +619,14 @@ class CompanyCog(commands.Cog):
             await interaction.followup.send("❌ Duration must be between 1 and 720 hours (30 days).")
             return
 
-        if interest_rate < 0 or interest_rate > 100:
+        if not math.isfinite(interest_rate) or interest_rate < 0 or interest_rate > 100:
             await interaction.followup.send("❌ Interest rate must be between 0 and 100%.")
             return
 
         with get_db() as conn:
             cursor = conn.cursor()
-            
+            cursor.execute("BEGIN IMMEDIATE")
+
             # Check company exists and has enough treasury
             cursor.execute(
                 "SELECT name, treasury FROM parties WHERE party_id = ? AND is_company = 1",
@@ -616,6 +634,7 @@ class CompanyCog(commands.Cog):
             )
             company = cursor.fetchone()
             if not company:
+                conn.rollback()
                 await interaction.followup.send(
                     SmartErrorMessages.party_not_found(clean_id),
                     ephemeral=True
@@ -623,6 +642,7 @@ class CompanyCog(commands.Cog):
                 return
 
             if company["treasury"] < amount:
+                conn.rollback()
                 await interaction.followup.send(
                     SmartErrorMessages.insufficient_treasury(company["treasury"], amount, company["name"]),
                     ephemeral=True
@@ -638,6 +658,7 @@ class CompanyCog(commands.Cog):
                 (clean_id, interaction.user.id)
             )
             if cursor.fetchone():
+                conn.rollback()
                 await interaction.followup.send("❌ You already have a pending or active loan with this company.")
                 return
 
@@ -690,7 +711,8 @@ class CompanyCog(commands.Cog):
 
         with get_db() as conn:
             cursor = conn.cursor()
-            
+            cursor.execute("BEGIN IMMEDIATE")
+
             # Get loan request
             cursor.execute(
                 """
@@ -704,6 +726,7 @@ class CompanyCog(commands.Cog):
             loan = cursor.fetchone()
             
             if not loan:
+                conn.rollback()
                 await interaction.followup.send(
                     SmartErrorMessages.loan_not_found(request_id),
                     ephemeral=True
@@ -711,6 +734,7 @@ class CompanyCog(commands.Cog):
                 return
 
             if loan["status"] != "PENDING":
+                conn.rollback()
                 await interaction.followup.send(f"❌ Loan request #{request_id} is already {loan['status']}.")
                 return
 
@@ -722,11 +746,13 @@ class CompanyCog(commands.Cog):
             )
 
             if not (is_admin or is_manager):
+                conn.rollback()
                 await interaction.followup.send(SmartErrorMessages.permission_denied("approve loans", "Manager"))
                 return
 
             if approve:
                 if loan["treasury"] < loan["amount"]:
+                    conn.rollback()
                     await interaction.followup.send(
                         SmartErrorMessages.insufficient_treasury(loan["treasury"], loan["amount"], loan["name"]),
                         ephemeral=True
@@ -740,25 +766,41 @@ class CompanyCog(commands.Cog):
                 # Update loan status
                 cursor.execute(
                     """
-                    UPDATE loan_requests 
+                    UPDATE loan_requests
                     SET status = 'APPROVED', approved_time = ?, due_time = ?, approved_by = ?
-                    WHERE request_id = ?
+                    WHERE request_id = ? AND status = 'PENDING'
                     """,
                     (now.strftime("%Y-%m-%d %H:%M:%S"), due_time.strftime("%Y-%m-%d %H:%M:%S"), interaction.user.id, request_id)
                 )
+                if cursor.rowcount != 1:
+                    conn.rollback()
+                    await interaction.followup.send(
+                        "❌ This loan request was already processed.",
+                        ephemeral=True,
+                    )
+                    return
 
-                # Transfer money to user
                 loan_amount = loan["amount"]
                 cursor.execute(
-                    "UPDATE users SET balance = balance + ? WHERE user_id = ?",
-                    (loan_amount, loan["user_id"])
+                    """
+                    UPDATE parties SET treasury = treasury - ?
+                    WHERE party_id = ? AND treasury >= ?
+                    """,
+                    (loan_amount, loan["company_id"], loan_amount),
                 )
-                
-                # Deduct from company treasury
+                if cursor.rowcount != 1:
+                    conn.rollback()
+                    await interaction.followup.send(
+                        "❌ The company treasury no longer has enough funds.",
+                        ephemeral=True,
+                    )
+                    return
+
                 cursor.execute(
-                    "UPDATE parties SET treasury = treasury - ? WHERE party_id = ?",
-                    (loan_amount, loan["company_id"])
+                    "INSERT OR IGNORE INTO users (user_id, balance, message_count, premium_credits) VALUES (?, 0, 0, 0)",
+                    (loan["user_id"],),
                 )
+                adjust_wallet(cursor, loan["user_id"], loan_amount)
 
                 # Log transaction
                 cursor.execute(
@@ -791,10 +833,17 @@ class CompanyCog(commands.Cog):
                 cursor.execute(
                     """
                     UPDATE loan_requests SET status = 'REJECTED', approved_by = ?
-                    WHERE request_id = ?
+                    WHERE request_id = ? AND status = 'PENDING'
                     """,
                     (interaction.user.id, request_id)
                 )
+                if cursor.rowcount != 1:
+                    conn.rollback()
+                    await interaction.followup.send(
+                        "❌ This loan request was already processed.",
+                        ephemeral=True,
+                    )
+                    return
                 conn.commit()
                 await interaction.followup.send(f"❌ Loan #{request_id} rejected.")
 
@@ -919,8 +968,6 @@ class CompanyCog(commands.Cog):
         interaction: discord.Interaction,
         request_id: int
     ):
-        await interaction.response.defer(ephemeral=True)
-
         with get_db() as conn:
             cursor = conn.cursor()
             
@@ -936,14 +983,14 @@ class CompanyCog(commands.Cog):
             loan = cursor.fetchone()
             
             if not loan:
-                await interaction.followup.send(
+                await interaction.response.send_message(
                     SmartErrorMessages.loan_not_found(request_id),
                     ephemeral=True
                 )
                 return
 
             if loan["status"] != "APPROVED":
-                await interaction.followup.send(
+                await interaction.response.send_message(
                     f"❌ Loan #{request_id} is not approved (status: {loan['status']}).",
                     ephemeral=True
                 )
@@ -952,13 +999,11 @@ class CompanyCog(commands.Cog):
             # Calculate total owed with interest
             total_owed = loan["amount"] + (loan["amount"] * loan["interest_rate"] / 100)
 
-            # Check user balance
-            cursor.execute("SELECT balance FROM users WHERE user_id = ?", (interaction.user.id,))
-            user_row = cursor.fetchone()
-            balance = user_row["balance"] if user_row else 0.0
+            # Check exact wallet balance
+            balance, _ = get_wallet_balances(cursor, interaction.user.id)
 
             if balance < total_owed:
-                await interaction.followup.send(
+                await interaction.response.send_message(
                     SmartErrorMessages.insufficient_funds(balance, total_owed, "repay_loan"),
                     ephemeral=True
                 )
@@ -968,33 +1013,81 @@ class CompanyCog(commands.Cog):
         async def execute_repayment(modal_interaction: discord.Interaction):
             with get_db() as conn:
                 cursor = conn.cursor()
-                
-                cursor.execute("UPDATE users SET balance = balance - ? WHERE user_id = ?", (total_owed, interaction.user.id))
-                cursor.execute("UPDATE parties SET treasury = treasury + ? WHERE party_id = ?", (total_owed, loan["company_id"]))
+                cursor.execute("BEGIN IMMEDIATE")
                 cursor.execute(
                     """
-                    INSERT INTO loan_payments (request_id, user_id, amount) VALUES (?, ?, ?)
+                    SELECT amount, interest_rate, company_id
+                    FROM loan_requests
+                    WHERE request_id = ? AND user_id = ? AND status = 'APPROVED'
                     """,
-                    (request_id, interaction.user.id, total_owed)
+                    (request_id, interaction.user.id),
                 )
+                live_loan = cursor.fetchone()
+                if not live_loan:
+                    conn.rollback()
+                    await modal_interaction.response.send_message(
+                        "❌ This loan is no longer awaiting repayment.",
+                        ephemeral=True,
+                    )
+                    return
+
+                live_total = live_loan["amount"] + (
+                    live_loan["amount"] * live_loan["interest_rate"] / 100
+                )
+                live_wallet, _ = get_wallet_balances(cursor, interaction.user.id)
+                if live_wallet < live_total:
+                    conn.rollback()
+                    await modal_interaction.response.send_message(
+                        "❌ Your balance changed and is no longer sufficient to repay this loan.",
+                        ephemeral=True,
+                    )
+                    return
+                adjust_wallet(cursor, interaction.user.id, -live_total)
+
                 cursor.execute(
-                    "UPDATE loan_requests SET status = 'REPAID' WHERE request_id = ?",
-                    (request_id,)
+                    "UPDATE parties SET treasury = treasury + ? WHERE party_id = ?",
+                    (live_total, live_loan["company_id"]),
                 )
-                
-                # Log transaction
                 cursor.execute(
                     """
-                    INSERT INTO transaction_log (user_id, transaction_type, amount, description, party_id)
-                    VALUES (?, ?, ?, ?, ?)
+                    UPDATE loan_requests SET status = 'REPAID'
+                    WHERE request_id = ? AND status = 'APPROVED'
                     """,
-                    (interaction.user.id, "repay_loan", -total_owed, f"Loan repayment to {loan['company_name']}", loan["company_id"])
+                    (request_id,),
+                )
+                if cursor.rowcount != 1:
+                    conn.rollback()
+                    await modal_interaction.response.send_message(
+                        "❌ This loan was already processed.",
+                        ephemeral=True,
+                    )
+                    return
+
+                cursor.execute(
+                    """
+                    INSERT INTO loan_payments (request_id, user_id, amount)
+                    VALUES (?, ?, ?)
+                    """,
+                    (request_id, interaction.user.id, live_total),
+                )
+                cursor.execute(
+                    """
+                    INSERT INTO transaction_log
+                    (user_id, transaction_type, amount, description, party_id)
+                    VALUES (?, 'repay_loan', ?, ?, ?)
+                    """,
+                    (
+                        interaction.user.id,
+                        -live_total,
+                        f"Loan repayment to {loan['company_name']}",
+                        live_loan["company_id"],
+                    ),
                 )
                 conn.commit()
 
             await modal_interaction.response.send_message(
-                f"✅ Loan #{request_id} repaid! Paid **${total_owed:.2f}** to **{loan['company_name']}** (including {loan['interest_rate']}% interest).",
-                ephemeral=True
+                f"✅ Loan #{request_id} repaid! Paid **${live_total:.2f}** to **{loan['company_name']}** (including {live_loan['interest_rate']}% interest).",
+                ephemeral=True,
             )
 
         modal = ConfirmLoanRepaymentModal(
@@ -1004,7 +1097,7 @@ class CompanyCog(commands.Cog):
             total_owed,
             execute_repayment
         )
-        await interaction.followup.send_modal(modal)
+        await interaction.response.send_modal(modal)
 
     @app_commands.command(
         name="delete_company",
@@ -1061,9 +1154,15 @@ class CompanyCog(commands.Cog):
                 partners = cursor.fetchall()
                 
                 if not is_admin:
+                    is_partner = any(p["user_id"] == interaction.user.id for p in partners)
+                    if not is_partner:
+                        await interaction.followup.send(
+                            "❌ Only a current partner or an administrator can delete this partnership."
+                        )
+                        return
                     if len(partners) > 1:
                         await interaction.followup.send(
-                            "❌ Partnership deletion requires all partners to agree. Use admin command or have all partners vote."
+                            "❌ Multi-partner dissolution voting is not implemented yet. An administrator must delete this partnership."
                         )
                         return
 
@@ -1073,83 +1172,130 @@ class CompanyCog(commands.Cog):
                     await interaction.followup.send("❌ Only admins can delete a corporation.")
                     return
 
-            # Execute deletion
-            cursor.execute("DELETE FROM parties WHERE party_id = ?", (clean_id,))
-            cursor.execute("DELETE FROM shares WHERE party_id = ?", (clean_id,))
-            cursor.execute("DELETE FROM market_orders WHERE party_id = ?", (clean_id,))
-            cursor.execute("DELETE FROM stock_history WHERE party_id = ?", (clean_id,))
-            cursor.execute("DELETE FROM board_members WHERE company_id = ?", (clean_id,))
-            cursor.execute("DELETE FROM company_investments WHERE company_id = ?", (clean_id,))
-            cursor.execute("DELETE FROM company_paychecks WHERE company_id = ?", (clean_id,))
-            cursor.execute("DELETE FROM company_votes WHERE company_id = ?", (clean_id,))
-            cursor.execute("DELETE FROM loan_requests WHERE company_id = ?", (clean_id,))
+            delete_entity_data(cursor, clean_id)
             conn.commit()
 
         await interaction.followup.send(f"🗑️ Company **{company['name']}** (`{clean_id}`) has been deleted.")
 
     @tasks.loop(seconds=60.0)
     async def process_loans(self):
-        """Check for overdue loans and mark as defaulted."""
+        """Settle overdue loans exactly once."""
+        notifications = []
         with get_db() as conn:
             cursor = conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE")
             now = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
-            
-            # Find overdue loans
+
             cursor.execute(
                 """
-                SELECT l.request_id, l.user_id, l.company_id, l.amount, l.interest_rate, p.name as company_name
+                SELECT l.request_id, l.user_id, l.company_id, l.amount,
+                       l.interest_rate, p.name AS company_name
                 FROM loan_requests l
                 JOIN parties p ON l.company_id = p.party_id
                 WHERE l.status = 'APPROVED' AND l.due_time <= ?
                 """,
-                (now,)
+                (now,),
             )
             overdue = cursor.fetchall()
-            
+
             for loan in overdue:
-                total_owed = loan["amount"] + (loan["amount"] * loan["interest_rate"] / 100)
-                
-                # Check if user has enough to auto-repay
-                cursor.execute("SELECT balance FROM users WHERE user_id = ?", (loan["user_id"],))
-                user_row = cursor.fetchone()
-                balance = user_row["balance"] if user_row else 0.0
-                
+                total_owed = loan["amount"] + (
+                    loan["amount"] * loan["interest_rate"] / 100
+                )
+                balance, _ = get_wallet_balances(cursor, loan["user_id"])
+
                 if balance >= total_owed:
-                    # Auto-repay
-                    cursor.execute("UPDATE users SET balance = balance - ? WHERE user_id = ?", (total_owed, loan["user_id"]))
-                    cursor.execute("UPDATE parties SET treasury = treasury + ? WHERE party_id = ?", (total_owed, loan["company_id"]))
                     cursor.execute(
-                        "UPDATE loan_requests SET status = 'REPAID' WHERE request_id = ?",
-                        (loan["request_id"],)
+                        """
+                        UPDATE loan_requests SET status = 'REPAID'
+                        WHERE request_id = ? AND status = 'APPROVED'
+                        """,
+                        (loan["request_id"],),
+                    )
+                    if cursor.rowcount != 1:
+                        continue
+
+                    try:
+                        adjust_wallet(cursor, loan["user_id"], -total_owed)
+                    except ValueError:
+                        cursor.execute(
+                            "UPDATE loan_requests SET status = 'APPROVED' WHERE request_id = ?",
+                            (loan["request_id"],),
+                        )
+                        continue
+
+                    cursor.execute(
+                        "UPDATE parties SET treasury = treasury + ? WHERE party_id = ?",
+                        (total_owed, loan["company_id"]),
                     )
                     cursor.execute(
-                        "INSERT INTO loan_payments (request_id, user_id, amount) VALUES (?, ?, ?)",
-                        (loan["request_id"], loan["user_id"], total_owed)
+                        """
+                        INSERT INTO loan_payments (request_id, user_id, amount)
+                        VALUES (?, ?, ?)
+                        """,
+                        (loan["request_id"], loan["user_id"], total_owed),
+                    )
+                    cursor.execute(
+                        """
+                        INSERT INTO transaction_log
+                        (user_id, transaction_type, amount, description, party_id)
+                        VALUES (?, 'repay_loan', ?, ?, ?)
+                        """,
+                        (
+                            loan["user_id"],
+                            -total_owed,
+                            f"Automatic repayment to {loan['company_name']}",
+                            loan["company_id"],
+                        ),
                     )
                 else:
-                    # Default the loan
                     cursor.execute(
-                        "UPDATE loan_requests SET status = 'DEFAULTED' WHERE request_id = ?",
-                        (loan["request_id"],)
+                        """
+                        UPDATE loan_requests SET status = 'DEFAULTED'
+                        WHERE request_id = ? AND status = 'APPROVED'
+                        """,
+                        (loan["request_id"],),
                     )
-                    # User goes into debt - they can't buy anything until fixed
+                    if cursor.rowcount != 1:
+                        continue
+
                     cursor.execute(
                         "UPDATE users SET debt = COALESCE(debt, 0) + ? WHERE user_id = ?",
-                        (total_owed, loan["user_id"])
+                        (total_owed, loan["user_id"]),
                     )
-                    
-                    # Notify user
-                    try:
-                        user = await self.bot.fetch_user(loan["user_id"])
-                        await user.send(
-                            f"💀 **LOAN DEFAULTED!** Your loan of **${loan['amount']:.2f}** from **{loan['company_name']}** has defaulted.\n"
-                            f"You now owe **${total_owed:.2f}** in debt. You cannot make purchases until this is paid off.\n"
-                            f"Use `/manage_debt` to see your debt status."
+                    cursor.execute(
+                        """
+                        INSERT INTO transaction_log
+                        (user_id, transaction_type, amount, description, party_id)
+                        VALUES (?, 'loan_default', 0, ?, ?)
+                        """,
+                        (
+                            loan["user_id"],
+                            f"Loan #{loan['request_id']} defaulted; debt increased by ${total_owed:.2f}",
+                            loan["company_id"],
+                        ),
+                    )
+                    notifications.append(
+                        (
+                            loan["user_id"],
+                            loan["amount"],
+                            total_owed,
+                            loan["company_name"],
                         )
-                    except:
-                        pass
-                
-                conn.commit()
+                    )
+
+            conn.commit()
+
+        for user_id, principal, total_owed, company_name in notifications:
+            try:
+                user = await self.bot.fetch_user(user_id)
+                await user.send(
+                    f"Your loan of **${principal:.2f}** from **{company_name}** has defaulted. "
+                    f"Your recorded debt is now **${total_owed:.2f}**. "
+                    "Use /manage_debt to view your debt status."
+                )
+            except (discord.Forbidden, discord.NotFound):
+                pass
 
     @app_commands.command(
         name="manage_debt",
@@ -1200,7 +1346,7 @@ class CompanyCog(commands.Cog):
     ):
         await interaction.response.defer(ephemeral=True)
 
-        if amount <= 0:
+        if not math.isfinite(amount) or amount <= 0:
             await interaction.followup.send(
                 SmartErrorMessages.invalid_amount(amount),
                 ephemeral=True
@@ -1209,21 +1355,25 @@ class CompanyCog(commands.Cog):
 
         with get_db() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT balance, debt FROM users WHERE user_id = ?", (interaction.user.id,))
+            cursor.execute("BEGIN IMMEDIATE")
+            cursor.execute("SELECT debt FROM users WHERE user_id = ?", (interaction.user.id,))
             user_row = cursor.fetchone()
             
             if not user_row:
+                conn.rollback()
                 await interaction.followup.send("❌ User not found.")
                 return
 
-            balance = user_row["balance"] or 0.0
+            balance, _ = get_wallet_balances(cursor, interaction.user.id)
             debt = user_row["debt"] or 0.0
 
             if debt <= 0:
+                conn.rollback()
                 await interaction.followup.send("✅ You have no debt to pay.")
                 return
 
             if balance < amount:
+                conn.rollback()
                 await interaction.followup.send(
                     SmartErrorMessages.insufficient_funds(balance, amount, "pay_debt"),
                     ephemeral=True
@@ -1232,9 +1382,10 @@ class CompanyCog(commands.Cog):
 
             # Pay toward debt
             payment = min(amount, debt)
+            adjust_wallet(cursor, interaction.user.id, -payment)
             cursor.execute(
-                "UPDATE users SET balance = balance - ?, debt = debt - ? WHERE user_id = ?",
-                (payment, payment, interaction.user.id)
+                "UPDATE users SET debt = debt - ? WHERE user_id = ?",
+                (payment, interaction.user.id),
             )
             
             # Log transaction
@@ -1283,7 +1434,7 @@ class CompanyCog(commands.Cog):
             return
 
         if salary is not None:
-            if salary < 0:
+            if not math.isfinite(salary) or salary < 0:
                 await interaction.followup.send("❌ Salary cannot be negative.")
                 return
             if not employee:

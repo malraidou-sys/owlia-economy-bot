@@ -8,7 +8,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
 import discord
-from database import get_db, execute_trade, get_user_share_weight, get_order_remaining_shares
+from database import adjust_wallet, get_db, execute_trade, get_user_share_weight, get_order_remaining_shares, get_wallet_balances
+from money import format_money, money_from_db
 
 
 class CompanyVoteView(discord.ui.View):
@@ -262,27 +263,64 @@ class BuyFromBotView(discord.ui.View):
         total_cost = self.shares * self.price_per_share
         with get_db() as conn:
             cursor = conn.cursor()
-            
+            cursor.execute("BEGIN IMMEDIATE")
+
+            user_bal, _ = get_wallet_balances(cursor, interaction.user.id)
+
             cursor.execute(
-                "SELECT balance FROM users WHERE user_id = ?",
-                (interaction.user.id,),
+                "SELECT treasury, total_shares FROM parties WHERE party_id = ?",
+                (self.party_id,),
             )
-            user_row = cursor.fetchone()
-            user_bal = user_row["balance"] if user_row else 0.0
+            p_data = cursor.fetchone()
+            if not p_data:
+                conn.rollback()
+                await interaction.response.send_message(
+                    "❌ This entity is no longer available.", ephemeral=True
+                )
+                return
+
+            cursor.execute(
+                "SELECT COALESCE(SUM(shares_owned), 0) AS owned FROM shares WHERE party_id = ?",
+                (self.party_id,),
+            )
+            owned_row = cursor.fetchone()
+            available_shares = max(0.0, p_data["total_shares"] - owned_row["owned"])
+            current_price = p_data["treasury"] / p_data["total_shares"] if p_data["total_shares"] > 0 else 0.0
+            if abs(current_price - self.price_per_share) > 1e-9:
+                conn.rollback()
+                await interaction.response.send_message(
+                    "❌ The share price changed while this menu was open. Please open a new purchase menu.",
+                    ephemeral=True,
+                )
+                return
+
+            if available_shares < self.shares:
+                conn.rollback()
+                await interaction.response.send_message(
+                    f"❌ Only {available_shares:.2f} unissued shares remain.",
+                    ephemeral=True,
+                )
+                return
 
             if user_bal < total_cost:
+                conn.rollback()
                 await interaction.response.send_message(
                     f"❌ Insufficient funds! Total cost: **${total_cost:.2f}**, Balance: **${user_bal:.2f}**.",
                     ephemeral=True,
                 )
                 return
 
-            # Deduct money from user
-            cursor.execute(
-                "UPDATE users SET balance = balance - ? WHERE user_id = ?",
-                (total_cost, interaction.user.id),
-            )
-            
+            # Deduct money from the exact wallet
+            live_wallet, _ = get_wallet_balances(cursor, interaction.user.id)
+            if live_wallet < total_cost:
+                conn.rollback()
+                await interaction.response.send_message(
+                    "❌ Your balance changed and is no longer sufficient.",
+                    ephemeral=True,
+                )
+                return
+            adjust_wallet(cursor, interaction.user.id, -total_cost)
+
             # Give shares to user (bot's unissued shares)
             cursor.execute(
                 """
@@ -301,11 +339,7 @@ class BuyFromBotView(discord.ui.View):
                 (interaction.user.id, "buy_from_bot", -total_cost, f"Purchased {self.shares:.2f} shares from bot at ${self.price_per_share:.2f} each", self.party_id)
             )
             
-            # Get current price for display
-            cursor.execute("SELECT treasury, total_shares FROM parties WHERE party_id = ?", (self.party_id,))
-            p_data = cursor.fetchone()
-            current_price = p_data["treasury"] / p_data["total_shares"] if p_data["total_shares"] > 0 else 0.0
-            
+            # Commit after the balance and unissued-share checks pass.
             conn.commit()
 
         button.disabled = True
@@ -334,9 +368,10 @@ class CounterOfferModal(discord.ui.Modal, title="Submit Counter-Offer"):
         self.bot = bot_instance
 
     async def on_submit(self, interaction: discord.Interaction):
+        import math
         try:
             offer_price = float(self.price.value)
-            if offer_price <= 0:
+            if not math.isfinite(offer_price) or offer_price <= 0:
                 raise ValueError
         except ValueError:
             await interaction.response.send_message(
@@ -613,9 +648,10 @@ class ConfirmAcceptanceModal(discord.ui.Modal, title="Express Interest in Offer"
             )
             return
         
+        import math
         try:
             shares = float(shares_input.value)
-            if shares <= 0:
+            if not math.isfinite(shares) or shares <= 0:
                 raise ValueError
             if shares > self.max_shares:
                 await interaction.response.send_message(
@@ -630,51 +666,105 @@ class ConfirmAcceptanceModal(discord.ui.Modal, title="Express Interest in Offer"
             )
             return
         
-        # Check if user has enough funds/shares
+        # Revalidate the live order and available quantity under a write lock.
+        # Pending interests count against the remaining order quantity.
         with get_db() as conn:
             cursor = conn.cursor()
-            
-            if self.order["order_type"] == "SELL":
-                # Buyer needs funds
-                total_cost = shares * self.order["price_per_share"]
-                cursor.execute(
-                    "SELECT balance FROM users WHERE user_id = ?",
-                    (interaction.user.id,)
+            cursor.execute("BEGIN IMMEDIATE")
+            cursor.execute(
+                """
+                SELECT mo.*, COALESCE(mos.status, 'OPEN') AS order_status
+                FROM market_orders mo
+                LEFT JOIN market_order_status mos ON mos.order_id = mo.order_id
+                WHERE mo.order_id = ?
+                """,
+                (self.order["order_id"],),
+            )
+            current_order = cursor.fetchone()
+            if not current_order or current_order["order_status"] not in ("OPEN", "PARTIAL"):
+                conn.rollback()
+                await interaction.response.send_message(
+                    "❌ This listing is no longer available.", ephemeral=True
                 )
-                row = cursor.fetchone()
-                balance = row["balance"] if row else 0.0
+                return
+
+            if current_order["user_id"] == interaction.user.id:
+                conn.rollback()
+                await interaction.response.send_message(
+                    "❌ You cannot express interest in your own listing.", ephemeral=True
+                )
+                return
+
+            cursor.execute(
+                """
+                SELECT COALESCE(SUM(shares_count), 0) AS total
+                FROM market_acceptances
+                WHERE order_id = ? AND status IN ('PENDING', 'ACCEPTED')
+                """,
+                (self.order["order_id"],),
+            )
+            pending_total = cursor.fetchone()["total"]
+            available = max(0.0, current_order["shares_count"] - pending_total)
+            if shares > available + 1e-9:
+                conn.rollback()
+                await interaction.response.send_message(
+                    f"❌ Only {available:.2f} shares remain available on this listing.",
+                    ephemeral=True,
+                )
+                return
+
+            cursor.execute(
+                "SELECT status FROM market_acceptances WHERE order_id = ? AND user_id = ?",
+                (self.order["order_id"], interaction.user.id),
+            )
+            existing = cursor.fetchone()
+            if existing:
+                conn.rollback()
+                await interaction.response.send_message(
+                    "❌ You already have an acceptance record for this listing.",
+                    ephemeral=True,
+                )
+                return
+
+            if current_order["order_type"] == "SELL":
+                total_cost = shares * current_order["price_per_share"]
+                balance, _ = get_wallet_balances(cursor, interaction.user.id)
                 if balance < total_cost:
+                    conn.rollback()
                     await interaction.response.send_message(
                         f"❌ Insufficient funds! You need **${total_cost:.2f}** but have **${balance:.2f}**.",
-                        ephemeral=True
+                        ephemeral=True,
                     )
                     return
             else:
-                # Seller needs shares
                 cursor.execute(
                     "SELECT shares_owned FROM shares WHERE user_id = ? AND party_id = ?",
-                    (interaction.user.id, self.order["party_id"])
+                    (interaction.user.id, current_order["party_id"]),
                 )
                 row = cursor.fetchone()
                 owned = row["shares_owned"] if row else 0.0
                 if owned < shares:
+                    conn.rollback()
                     await interaction.response.send_message(
                         f"❌ You don't have enough shares! You own **{owned:.2f}** but need **{shares:.2f}**.",
-                        ephemeral=True
+                        ephemeral=True,
                     )
                     return
-            
-            # Create acceptance
+
             cursor.execute(
                 """
                 INSERT INTO market_acceptances (order_id, user_id, shares_count, price_per_share, status)
                 VALUES (?, ?, ?, ?, 'PENDING')
                 """,
-                (self.order["order_id"], interaction.user.id, shares, self.order["price_per_share"])
+                (
+                    current_order["order_id"],
+                    interaction.user.id,
+                    shares,
+                    current_order["price_per_share"],
+                ),
             )
             acceptance_id = cursor.lastrowid
-            
-            # Log transaction
+
             cursor.execute(
                 """
                 INSERT INTO transaction_log (user_id, transaction_type, amount, description, party_id)
@@ -682,9 +772,9 @@ class ConfirmAcceptanceModal(discord.ui.Modal, title="Express Interest in Offer"
                 """,
                 (
                     interaction.user.id,
-                    f"Expressed interest in order #{self.order['order_id']} for {shares:.2f} shares at ${self.order['price_per_share']:.2f}",
-                    self.order["party_id"]
-                )
+                    f"Expressed interest in order #{current_order['order_id']} for {shares:.2f} shares at ${current_order['price_per_share']:.2f}",
+                    current_order["party_id"],
+                ),
             )
             conn.commit()
         
@@ -748,6 +838,20 @@ class PartySetupModal(discord.ui.Modal, title="Add Initial Party"):
         except (ValueError, IndexError):
             await interaction.response.send_message(
                 "❌ Invalid format for Tax % and Shares. Use `tax, shares` format (e.g. `0, 20`).",
+                ephemeral=True,
+            )
+            return
+
+        import math
+        if (
+            not math.isfinite(tax)
+            or not math.isfinite(shares)
+            or tax < 0
+            or tax > 100
+            or shares <= 0
+        ):
+            await interaction.response.send_message(
+                "❌ Tax must be between 0 and 100, and starting shares must be positive.",
                 ephemeral=True,
             )
             return
@@ -991,7 +1095,12 @@ class OrderManageView(discord.ui.View):
     async def edit_price(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ):
-        """Open modal to edit order price."""
+        """Only the order owner may edit the listing."""
+        if interaction.user.id != self.order["user_id"]:
+            await interaction.response.send_message(
+                "❌ Only the order owner can edit this listing.", ephemeral=True
+            )
+            return
         modal = EditPriceModal(self.order, self.refresh_callback)
         await interaction.response.send_modal(modal)
 
@@ -1006,6 +1115,7 @@ class OrderManageView(discord.ui.View):
         """Cancel and delete the order."""
         with get_db() as conn:
             cursor = conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE")
             cursor.execute(
                 "SELECT * FROM market_orders WHERE order_id = ?",
                 (self.order["order_id"],),
@@ -1013,8 +1123,16 @@ class OrderManageView(discord.ui.View):
             current_order = cursor.fetchone()
 
             if not current_order:
+                conn.rollback()
                 await interaction.response.send_message(
                     "❌ Order no longer exists.", ephemeral=True
+                )
+                return
+
+            if interaction.user.id != current_order["user_id"]:
+                conn.rollback()
+                await interaction.response.send_message(
+                    "❌ Only the order owner can cancel this listing.", ephemeral=True
                 )
                 return
 
@@ -1022,9 +1140,10 @@ class OrderManageView(discord.ui.View):
             if current_order["order_type"] == "BUY":
                 refund = current_order["shares_count"] * current_order["price_per_share"]
                 cursor.execute(
-                    "UPDATE users SET balance = balance + ? WHERE user_id = ?",
-                    (refund, interaction.user.id),
+                    "INSERT OR IGNORE INTO users (user_id, balance, message_count, premium_credits) VALUES (?, 0, 0, 0)",
+                    (interaction.user.id,),
                 )
+                adjust_wallet(cursor, interaction.user.id, refund)
             else:
                 # Return shares to user
                 cursor.execute(
@@ -1085,37 +1204,86 @@ class EditPriceModal(discord.ui.Modal, title="Edit Order Price"):
         self.refresh_callback = refresh_callback
     
     async def on_submit(self, interaction: discord.Interaction):
+        import math
+
         try:
             new_price = float(self.new_price.value)
-            if new_price <= 0:
+            if not math.isfinite(new_price) or new_price <= 0:
                 raise ValueError
         except ValueError:
             await interaction.response.send_message(
                 "❌ Please enter a valid positive number.",
-                ephemeral=True
+                ephemeral=True,
             )
             return
-        
+
         with get_db() as conn:
             cursor = conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE")
+            cursor.execute(
+                """
+                SELECT mo.*, COALESCE(mos.status, 'OPEN') AS order_status
+                FROM market_orders mo
+                LEFT JOIN market_order_status mos ON mos.order_id = mo.order_id
+                WHERE mo.order_id = ?
+                """,
+                (self.order["order_id"],),
+            )
+            current = cursor.fetchone()
+            if not current:
+                conn.rollback()
+                await interaction.response.send_message(
+                    "❌ This listing no longer exists.", ephemeral=True
+                )
+                return
+            if interaction.user.id != current["user_id"]:
+                conn.rollback()
+                await interaction.response.send_message(
+                    "❌ Only the order owner can edit this listing.", ephemeral=True
+                )
+                return
+            if current["order_status"] not in ("OPEN", "PARTIAL"):
+                conn.rollback()
+                await interaction.response.send_message(
+                    "❌ Only an active listing can be edited.", ephemeral=True
+                )
+                return
+
+            old_price = float(current["price_per_share"])
+            if current["order_type"] == "BUY":
+                # BUY listings escrow the limit-price value for their remaining
+                # quantity. Keep that escrow aligned with the edited limit.
+                adjustment = (new_price - old_price) * float(current["shares_count"])
+                if adjustment > 0:
+                    live_wallet, _ = get_wallet_balances(cursor, interaction.user.id)
+                    if live_wallet < adjustment:
+                        conn.rollback()
+                        await interaction.response.send_message(
+                            "❌ You do not have enough available balance to raise this buy order's price.",
+                            ephemeral=True,
+                        )
+                        return
+                    adjust_wallet(cursor, interaction.user.id, -adjustment)
+                elif adjustment < 0:
+                    adjust_wallet(cursor, interaction.user.id, -adjustment)
+
             cursor.execute(
                 "UPDATE market_orders SET price_per_share = ? WHERE order_id = ?",
-                (new_price, self.order["order_id"])
+                (new_price, self.order["order_id"]),
             )
             cursor.execute(
                 "UPDATE market_order_status SET updated_at = CURRENT_TIMESTAMP WHERE order_id = ?",
-                (self.order["order_id"],)
+                (self.order["order_id"],),
             )
             conn.commit()
-        
+
         await interaction.response.send_message(
             f"✅ Price updated to **${new_price:.2f}** for order #{self.order['order_id']:03d}.",
-            ephemeral=True
+            ephemeral=True,
         )
-        
+
         if interaction.guild_id:
             await self.refresh_callback(interaction.guild_id)
-
 
 class AcceptanceSelect(discord.ui.Select):
     """Select an acceptance to accept or reject."""
@@ -1222,26 +1390,33 @@ class PendingAcceptanceView(discord.ui.View):
             return
         
         # Execute the trade
-        with get_db() as conn:
-            cursor = conn.cursor()
-            
+        if self.order["order_type"] == "SELL":
             buyer_id = self.acceptance["user_id"]
             seller_id = self.order["user_id"]
-            
-            # The order is from the seller (SELL order), the acceptance is from a buyer
-            await execute_trade(
-                conn,
-                cursor,
-                buyer_id,
-                seller_id,
-                self.order["party_id"],
-                self.acceptance["shares_count"],
-                self.order["price_per_share"],
-                "SELL",
-                self.order["order_id"],
-                self.acceptance["acceptance_id"]
+        else:
+            buyer_id = self.order["user_id"]
+            seller_id = self.acceptance["user_id"]
+        try:
+            with get_db() as conn:
+                cursor = conn.cursor()
+                await execute_trade(
+                    conn,
+                    cursor,
+                    buyer_id,
+                    seller_id,
+                    self.order["party_id"],
+                    self.acceptance["shares_count"],
+                    self.acceptance["price_per_share"],
+                    self.order["order_type"],
+                    self.order["order_id"],
+                    self.acceptance["acceptance_id"]
+                )
+                conn.commit()
+        except ValueError as exc:
+            await interaction.response.send_message(
+                f"❌ Trade could not be completed: {exc}", ephemeral=True
             )
-            conn.commit()
+            return
         
         await interaction.response.edit_message(
             content=f"✅ Trade executed! {self.acceptance['shares_count']:.2f} shares sold to <@{buyer_id}> at ${self.order['price_per_share']:.2f}.",
@@ -1328,6 +1503,11 @@ class CounterSelect(discord.ui.Select):
         self.refresh_callback = refresh_callback
 
     async def callback(self, interaction: discord.Interaction):
+        if interaction.user.id != self.order["user_id"]:
+            await interaction.response.send_message(
+                "❌ Only the order owner can accept counter-offers.", ephemeral=True
+            )
+            return
         selected_offer = self.counter_offers[self.values[0]]
         with get_db() as conn:
             cursor = conn.cursor()
@@ -1338,15 +1518,8 @@ class CounterSelect(discord.ui.Select):
             )
 
             if self.order["order_type"] == "SELL":
-                cursor.execute(
-                    "SELECT balance FROM users WHERE user_id = ?", (buyer_id,)
-                )
-                user_row = cursor.fetchone()
-                if (
-                    not user_row
-                    or user_row["balance"]
-                    < selected_offer["price"] * self.order["shares_count"]
-                ):
+                buyer_wallet, _ = get_wallet_balances(cursor, buyer_id)
+                if buyer_wallet < selected_offer["price"] * self.order["shares_count"]:
                     await interaction.response.send_message(
                         "❌ User no longer has enough funds.", ephemeral=True
                     )
@@ -1364,20 +1537,28 @@ class CounterSelect(discord.ui.Select):
                     )
                     return
 
-            # Execute trade with the counter-offer price
-            await execute_trade(
-                conn,
-                cursor,
-                buyer_id,
-                seller_id,
-                self.order["party_id"],
-                self.order["shares_count"],
-                selected_offer["price"],
-                self.order["order_type"],
-                self.order["order_id"],
-                None  # No acceptance ID for counter-offers
-            )
-            conn.commit()
+            # Execute trade with the counter-offer price. The database layer
+            # revalidates funds, shares, and remaining order quantity atomically.
+            try:
+                await execute_trade(
+                    conn,
+                    cursor,
+                    buyer_id,
+                    seller_id,
+                    self.order["party_id"],
+                    self.order["shares_count"],
+                    selected_offer["price"],
+                    self.order["order_type"],
+                    self.order["order_id"],
+                    None
+                )
+                conn.commit()
+            except ValueError as exc:
+                conn.rollback()
+                await interaction.response.send_message(
+                    f"❌ Trade could not be completed: {exc}", ephemeral=True
+                )
+                return
 
         await interaction.response.edit_message(
             content=f"✅ Counter-offer from User {selected_offer['user_id']} Accepted at **${selected_offer['price']:.2f}**!",
@@ -1436,9 +1617,10 @@ class HistoryView(discord.ui.View):
             emoji = emoji_map.get(tx["transaction_type"], "📊")
             
             # Format amount with sign
-            amount = tx["amount"]
+            exact_amount = tx["amount_exact"] if "amount_exact" in tx.keys() else None
+            amount = money_from_db(exact_amount if exact_amount is not None else tx["amount"])
             sign = "+" if amount > 0 else ""
-            amount_str = f"{sign}${amount:.2f}" if amount != 0 else "$0.00"
+            amount_str = f"{sign}{format_money(abs(amount))}" if amount != 0 else "$0"
             
             # Parse timestamp
             try:
@@ -1497,7 +1679,7 @@ class HistoryView(discord.ui.View):
             cursor = conn.cursor()
             cursor.execute(
                 """
-                SELECT log_id, transaction_type, amount, description, party_id, timestamp
+                SELECT log_id, transaction_type, amount, amount_exact, description, party_id, timestamp
                 FROM transaction_log 
                 WHERE user_id = ? 
                 ORDER BY timestamp DESC 

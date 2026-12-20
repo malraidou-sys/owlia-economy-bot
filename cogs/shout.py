@@ -3,7 +3,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from datetime import datetime, timedelta
-from database import get_db, get_user_managed_parties
+from database import adjust_wallet, get_db, get_user_managed_parties, get_wallet_balances
 from safety import safety_wrapper, financial_safety, InputValidator
 from utils.errors import SmartErrorMessages
 from typing import List, Dict, Optional
@@ -249,9 +249,8 @@ class ShoutCog(commands.Cog):
         
         with get_db() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT balance FROM users WHERE user_id = ?", (interaction.user.id,))
-            row = cursor.fetchone()
-            balance = row["balance"] if row else 0.0
+            cursor.execute("BEGIN IMMEDIATE")
+            balance, _ = get_wallet_balances(cursor, interaction.user.id)
             
             if balance < self.SHOUT_COST:
                 await interaction.followup.send(
@@ -289,10 +288,7 @@ class ShoutCog(commands.Cog):
             ))
             shout_id = cursor.lastrowid
             
-            cursor.execute(
-                "UPDATE users SET balance = balance - ? WHERE user_id = ?",
-                (self.SHOUT_COST, interaction.user.id)
-            )
+            adjust_wallet(cursor, interaction.user.id, -self.SHOUT_COST)
             
             cursor.execute("""
                 INSERT INTO transaction_log (user_id, transaction_type, amount, description, party_id)
@@ -996,9 +992,7 @@ class ShoutCog(commands.Cog):
                 shout_id
             ))
             
-            cursor.execute("""
-                UPDATE users SET balance = balance + ? WHERE user_id = ?
-            """, (self.SHOUT_COST, shout_data["user_id"]))
+            adjust_wallet(cursor, shout_data["user_id"], self.SHOUT_COST)
             
             cursor.execute("""
                 INSERT INTO transaction_log (user_id, transaction_type, amount, description, party_id)
@@ -1250,9 +1244,8 @@ class ShoutCog(commands.Cog):
         
         with get_db() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT balance FROM users WHERE user_id = ?", (interaction.user.id,))
-            row = cursor.fetchone()
-            balance = row["balance"] if row else 0.0
+            cursor.execute("BEGIN IMMEDIATE")
+            balance, _ = get_wallet_balances(cursor, interaction.user.id)
             
             if balance < self.OPT_OUT_COST:
                 await interaction.followup.send(
@@ -1265,10 +1258,7 @@ class ShoutCog(commands.Cog):
                 )
                 return
             
-            cursor.execute(
-                "UPDATE users SET balance = balance - ? WHERE user_id = ?",
-                (self.OPT_OUT_COST, interaction.user.id)
-            )
+            adjust_wallet(cursor, interaction.user.id, -self.OPT_OUT_COST)
             
             cursor.execute("""
                 INSERT INTO shout_blacklist (user_id, refund_amount)

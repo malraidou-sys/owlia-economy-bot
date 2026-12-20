@@ -6,7 +6,7 @@ import datetime
 class ConfirmTransactionModal(discord.ui.Modal, title="Confirm Transaction"):
     """Modal for confirming financial transactions to prevent accidental actions."""
     
-    def __init__(self, action: str, amount: float, target: str, callback, command_name: str = None):
+    def __init__(self, action: str, amount, target: str, callback, command_name: str = None):
         super().__init__(timeout=120)
         self.action = action
         self.amount = amount

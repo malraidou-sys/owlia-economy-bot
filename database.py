@@ -1,18 +1,123 @@
 import sqlite3
 import datetime
+from decimal import Decimal
+
+from money import add_signed_money, money_from_db, money_to_db, parse_money
 
 DB_NAME = "server_economy.db"
 
 
 def get_db():
-    conn = sqlite3.connect(DB_NAME, timeout=10.0)
+    conn = sqlite3.connect(DB_NAME, timeout=30.0)
     conn.row_factory = sqlite3.Row
+    sync_state = {"suppressed": False}
+
+    def decimal_add(left, right):
+        return format(add_signed_money(money_from_db(left), money_from_db(right)), "f")
+
+    def decimal_delta(old_value, new_value):
+        return format(add_signed_money(money_from_db(new_value), -money_from_db(old_value)), "f")
+
+    def wallet_sync_suppressed():
+        return int(sync_state["suppressed"])
+
+    def decimal_is_negative(value):
+        return int(money_from_db(value) < 0)
+
+    def set_wallet_sync_suppressed(value):
+        sync_state["suppressed"] = bool(value)
+        return 1
+
+    conn.create_function("decimal_add", 2, decimal_add)
+    conn.create_function("decimal_delta", 2, decimal_delta)
+    conn.create_function("wallet_sync_suppressed", 0, wallet_sync_suppressed)
+    conn.create_function("decimal_is_negative", 1, decimal_is_negative)
+    conn.create_function("set_wallet_sync_suppressed", 1, set_wallet_sync_suppressed)
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 30000")
     return conn
 
 
 def init_db():
     with get_db() as conn:
+        conn.execute("PRAGMA journal_mode = WAL")
         cursor = conn.cursor()
+
+        # Create the base users table before applying column migrations.
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                balance REAL DEFAULT 0,
+                message_count INTEGER DEFAULT 0,
+                premium_credits INTEGER DEFAULT 0,
+                debt REAL DEFAULT 0
+            )
+            """
+        )
+
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS wallet_accounts (
+                user_id INTEGER PRIMARY KEY,
+                wallet TEXT NOT NULL DEFAULT '0',
+                savings TEXT NOT NULL DEFAULT '0',
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        cursor.execute(
+            """
+            INSERT OR IGNORE INTO wallet_accounts (user_id, wallet, savings)
+            SELECT user_id, CAST(balance AS TEXT), '0' FROM users
+            """
+        )
+
+        cursor.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS users_wallet_insert_sync
+            AFTER INSERT ON users
+            BEGIN
+                INSERT OR IGNORE INTO wallet_accounts (user_id, wallet, savings)
+                VALUES (NEW.user_id, CAST(NEW.balance AS TEXT), '0');
+            END
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS users_wallet_prevent_overdraft
+            BEFORE UPDATE OF balance ON users
+            WHEN wallet_sync_suppressed() = 0 AND NEW.balance IS NOT OLD.balance
+            BEGIN
+                SELECT CASE
+                    WHEN decimal_is_negative(
+                        decimal_add(
+                            COALESCE(
+                                (SELECT wallet FROM wallet_accounts WHERE user_id = OLD.user_id),
+                                CAST(OLD.balance AS TEXT)
+                            ),
+                            decimal_delta(OLD.balance, NEW.balance)
+                        )
+                    )
+                    THEN RAISE(ABORT, 'Insufficient exact wallet balance')
+                END;
+            END
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS users_wallet_update_sync
+            AFTER UPDATE OF balance ON users
+            WHEN wallet_sync_suppressed() = 0 AND NEW.balance IS NOT OLD.balance
+            BEGIN
+                UPDATE wallet_accounts
+                SET wallet = decimal_add(wallet, decimal_delta(OLD.balance, NEW.balance)),
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE user_id = NEW.user_id;
+            END
+            """
+        )
+
         cursor.execute(
             """
             CREATE TABLE IF NOT EXISTS special_coupons (
@@ -116,10 +221,21 @@ def init_db():
                 company_id TEXT,
                 user_id INTEGER,
                 salary REAL DEFAULT 0.0,
+                last_paid_at TIMESTAMP,
                 PRIMARY KEY (company_id, user_id)
             )
         """
         )
+
+        cursor.execute("PRAGMA table_info(company_paychecks)")
+        paycheck_columns = [col["name"] for col in cursor.fetchall()]
+        if "last_paid_at" not in paycheck_columns:
+            cursor.execute("ALTER TABLE company_paychecks ADD COLUMN last_paid_at TIMESTAMP")
+            # Existing schedules may have been paid by the old 60-second loop.
+            # Start their new six-hour interval at migration time.
+            cursor.execute(
+                "UPDATE company_paychecks SET last_paid_at = CURRENT_TIMESTAMP WHERE last_paid_at IS NULL"
+            )
 
         cursor.execute(
             """
@@ -287,12 +403,17 @@ def init_db():
                 user_id INTEGER,
                 transaction_type TEXT,
                 amount REAL,
+                amount_exact TEXT,
                 description TEXT,
                 party_id TEXT,
                 timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """
         )
+        cursor.execute("PRAGMA table_info(transaction_log)")
+        transaction_columns = {row["name"] for row in cursor.fetchall()}
+        if "amount_exact" not in transaction_columns:
+            cursor.execute("ALTER TABLE transaction_log ADD COLUMN amount_exact TEXT")
 
         # ─── SHOUT SYSTEM TABLES ──────────────────────────────────────────────
         cursor.execute(
@@ -688,7 +809,7 @@ def get_user_transactions(user_id: int, limit: int = 50, offset: int = 0):
         cursor = conn.cursor()
         cursor.execute(
             """
-            SELECT log_id, transaction_type, amount, description, party_id, timestamp
+            SELECT log_id, transaction_type, amount, amount_exact, description, party_id, timestamp
             FROM transaction_log 
             WHERE user_id = ? 
             ORDER BY timestamp DESC 
@@ -782,6 +903,39 @@ def get_order_remaining_shares(order_id: int) -> float:
         return max(0.0, order["shares_count"] - total_accepted)
 
 
+def delete_entity_data(cursor, entity_id: str):
+    """Delete an entity and its dependent records in foreign-key-safe order."""
+    cursor.execute(
+        "DELETE FROM loan_payments WHERE request_id IN (SELECT request_id FROM loan_requests WHERE company_id = ?)",
+        (entity_id,),
+    )
+    cursor.execute("DELETE FROM loan_requests WHERE company_id = ?", (entity_id,))
+    cursor.execute(
+        "DELETE FROM board_votes WHERE election_id IN (SELECT election_id FROM board_elections WHERE company_id = ?)",
+        (entity_id,),
+    )
+    cursor.execute(
+        "DELETE FROM board_candidates WHERE election_id IN (SELECT election_id FROM board_elections WHERE company_id = ?)",
+        (entity_id,),
+    )
+    cursor.execute("DELETE FROM board_elections WHERE company_id = ?", (entity_id,))
+    cursor.execute(
+        "DELETE FROM company_ballots WHERE vote_id IN (SELECT vote_id FROM company_votes WHERE company_id = ?)",
+        (entity_id,),
+    )
+    cursor.execute("DELETE FROM company_votes WHERE company_id = ?", (entity_id,))
+    cursor.execute("DELETE FROM company_paychecks WHERE company_id = ?", (entity_id,))
+    cursor.execute("DELETE FROM company_investments WHERE company_id = ?", (entity_id,))
+    cursor.execute("DELETE FROM board_members WHERE company_id = ?", (entity_id,))
+    cursor.execute("DELETE FROM party_member_stats WHERE party_id = ?", (entity_id,))
+    cursor.execute("DELETE FROM barred_users WHERE party_id = ?", (entity_id,))
+    cursor.execute("DELETE FROM shares WHERE party_id = ?", (entity_id,))
+    # Child market rows cascade from market_orders because foreign keys are enabled.
+    cursor.execute("DELETE FROM market_orders WHERE party_id = ?", (entity_id,))
+    cursor.execute("DELETE FROM stock_history WHERE party_id = ?", (entity_id,))
+    cursor.execute("DELETE FROM parties WHERE party_id = ?", (entity_id,))
+
+
 async def execute_trade(
     conn,
     cursor,
@@ -794,130 +948,248 @@ async def execute_trade(
     order_id,
     acceptance_id: int = None,
 ):
-    """Execute a trade, optionally from an acceptance."""
-    total_cost = trade_price * shares
+    """Execute one market fill with guarded balance/share updates.
 
-    # 1. Fetch entity metrics
+    Raises ValueError when the order, acceptance, buyer funds, or seller shares
+    are no longer valid. The caller owns the connection and must commit.
+    """
+    import math
+
+    try:
+        shares = float(shares)
+        trade_price = float(trade_price)
+    except (TypeError, ValueError):
+        raise ValueError("Invalid trade amount.")
+
+    if not math.isfinite(shares) or not math.isfinite(trade_price) or shares <= 0 or trade_price <= 0:
+        raise ValueError("Trade shares and price must be positive finite numbers.")
+
+    order_type = str(order_type).upper()
+    if order_type not in ("BUY", "SELL"):
+        raise ValueError("Invalid order type.")
+
+    # Lock before reading the order so cancellation, edits, and competing fills
+    # cannot invalidate the state between validation and settlement.
+    cursor.execute("BEGIN IMMEDIATE")
+
     cursor.execute(
-        "SELECT treasury, total_shares, is_company FROM parties WHERE party_id = ?",
+        "SELECT * FROM market_orders WHERE order_id = ? AND party_id = ? AND order_type = ?",
+        (order_id, party_id, order_type),
+    )
+    order = cursor.fetchone()
+    if not order:
+        raise ValueError("This market order is no longer active.")
+
+    if order_type == "SELL" and order["user_id"] != seller_id:
+        raise ValueError("Seller does not own this sell listing.")
+    if order_type == "BUY" and order["user_id"] != buyer_id:
+        raise ValueError("Buyer does not own this buy listing.")
+
+    if shares > float(order["shares_count"]) + 1e-9:
+        raise ValueError("The order no longer has enough shares remaining.")
+
+    cursor.execute(
+        "SELECT treasury, total_shares FROM parties WHERE party_id = ?",
         (party_id,),
     )
     party = cursor.fetchone()
+    if not party:
+        raise ValueError("The company or party no longer exists.")
 
-    standard_cost = (
-        (party["treasury"] / party["total_shares"])
-        if party and party["total_shares"] > 0
-        else 0.0
+    if acceptance_id is not None:
+        cursor.execute(
+            """
+            UPDATE market_acceptances
+            SET status = 'EXECUTED', executed_at = CURRENT_TIMESTAMP
+            WHERE acceptance_id = ? AND order_id = ? AND status = 'PENDING'
+            """,
+            (acceptance_id, order_id),
+        )
+        if cursor.rowcount != 1:
+            raise ValueError("This acceptance has already been processed.")
+
+    total_cost = shares * trade_price
+    original_cost = shares * float(order["price_per_share"])
+    standard_price = (
+        float(party["treasury"]) / float(party["total_shares"])
+        if party["total_shares"] > 0 else 0.0
     )
 
-    # 2. Transfer Funds & Shares Between Buyer/Seller
+    # A BUY order has already escrowed its original limit-price amount.
+    # A SELL order requires the accepting buyer to pay at execution time.
     if order_type == "SELL":
-        cursor.execute(
-            "UPDATE users SET balance = balance - ? WHERE user_id = ?",
-            (total_cost, buyer_id),
-        )
-        cursor.execute(
-            "UPDATE users SET balance = balance + ? WHERE user_id = ?",
-            (total_cost, seller_id),
-        )
+        try:
+            adjust_wallet(cursor, buyer_id, -total_cost)
+        except ValueError as exc:
+            raise ValueError("Buyer no longer has enough funds.") from exc
+    else:
+        difference = original_cost - total_cost
+        try:
+            adjust_wallet(cursor, buyer_id, difference)
+        except ValueError as exc:
+            raise ValueError("Buyer no longer has enough funds to cover the counter price.") from exc
 
+    # SELL orders escrow their shares when the listing is created.
+    # BUY orders do not escrow seller shares, so validate and debit them here.
+    if order_type == "BUY":
         cursor.execute(
-            "UPDATE shares SET shares_owned = shares_owned - ? WHERE user_id = ? AND party_id = ?",
-            (shares, seller_id, party_id),
+            "UPDATE shares SET shares_owned = shares_owned - ? WHERE user_id = ? AND party_id = ? AND shares_owned >= ?",
+            (shares, seller_id, party_id, shares),
         )
-        cursor.execute(
-            """
-            INSERT INTO shares (user_id, party_id, shares_owned) VALUES (?, ?, ?)
-            ON CONFLICT(user_id, party_id) DO UPDATE SET shares_owned = shares_owned + ?
+        if cursor.rowcount != 1:
+            raise ValueError("Seller no longer owns enough shares.")
+
+    cursor.execute(
+        """
+        INSERT INTO shares (user_id, party_id, shares_owned)
+        VALUES (?, ?, ?)
+        ON CONFLICT(user_id, party_id)
+        DO UPDATE SET shares_owned = shares_owned + excluded.shares_owned
         """,
-            (buyer_id, party_id, shares, shares),
-        )
-    else:  # "BUY" Order Execution
-        cursor.execute(
-            "SELECT price_per_share FROM market_orders WHERE order_id = ?",
-            (order_id,),
-        )
-        orig_order = cursor.fetchone()
-        orig_price = (
-            orig_order["price_per_share"] if orig_order else trade_price
-        )
-        orig_cost = orig_price * shares
+        (buyer_id, party_id, shares),
+    )
+    cursor.execute(
+        "INSERT OR IGNORE INTO users (user_id, balance, message_count, premium_credits) VALUES (?, 0, 0, 0)",
+        (seller_id,),
+    )
+    adjust_wallet(cursor, seller_id, total_cost)
 
-        cursor.execute(
-            "UPDATE users SET balance = balance + ? WHERE user_id = ?",
-            (total_cost, seller_id),
-        )
+    treasury_shift = (trade_price - standard_price) * shares
+    new_treasury = max(0.0, float(party["treasury"]) + treasury_shift)
+    cursor.execute(
+        "UPDATE parties SET treasury = ? WHERE party_id = ?",
+        (new_treasury, party_id),
+    )
 
-        if orig_cost > total_cost:
-            refund = orig_cost - total_cost
-            cursor.execute(
-                "UPDATE users SET balance = balance + ? WHERE user_id = ?",
-                (refund, buyer_id),
-            )
-        elif total_cost > orig_cost:
-            extra = total_cost - orig_cost
-            cursor.execute(
-                "UPDATE users SET balance = balance - ? WHERE user_id = ?",
-                (extra, buyer_id),
-            )
-
-        cursor.execute(
-            "UPDATE shares SET shares_owned = shares_owned - ? WHERE user_id = ? AND party_id = ?",
-            (shares, seller_id, party_id),
-        )
-        cursor.execute(
-            """
-            INSERT INTO shares (user_id, party_id, shares_owned) VALUES (?, ?, ?)
-            ON CONFLICT(user_id, party_id) DO UPDATE SET shares_owned = shares_owned + ?
-        """,
-            (buyer_id, party_id, shares, shares),
-        )
-
-    # 3. Apply Treasury shift based on price difference from standard cost
-    price_diff_per_share = trade_price - standard_cost
-    total_treasury_shift = price_diff_per_share * shares
-    
-    if total_treasury_shift != 0:
-        new_treasury = max(0.0, party["treasury"] + total_treasury_shift)
-        cursor.execute(
-            "UPDATE parties SET treasury = ? WHERE party_id = ?",
-            (new_treasury, party_id),
-        )
-    
-    # Track stock price in history
-    cursor.execute("SELECT treasury, total_shares FROM parties WHERE party_id = ?", (party_id,))
-    latest_p = cursor.fetchone()
-    new_price = latest_p["treasury"] / latest_p["total_shares"] if latest_p["total_shares"] > 0 else 0.0
+    cursor.execute(
+        "SELECT treasury, total_shares FROM parties WHERE party_id = ?",
+        (party_id,),
+    )
+    latest = cursor.fetchone()
+    new_price = (
+        latest["treasury"] / latest["total_shares"]
+        if latest and latest["total_shares"] > 0 else 0.0
+    )
     cursor.execute(
         "INSERT INTO stock_history (party_id, price) VALUES (?, ?)",
         (party_id, new_price),
     )
 
-    # 4. Mark acceptance as executed if provided
-    if acceptance_id:
-        cursor.execute(
-            "UPDATE market_acceptances SET status = 'EXECUTED', executed_at = CURRENT_TIMESTAMP WHERE acceptance_id = ?",
-            (acceptance_id,)
-        )
-    
-    # 5. Check if order is fully filled, update status
-    remaining = get_order_remaining_shares(order_id)
-    if remaining <= 0.001:
+    remaining = max(0.0, float(order["shares_count"]) - shares)
+    if remaining <= 1e-9:
         cursor.execute(
             "UPDATE market_order_status SET status = 'FILLED', updated_at = CURRENT_TIMESTAMP WHERE order_id = ?",
-            (order_id,)
+            (order_id,),
         )
-        # Delete the order and its acceptances
         cursor.execute("DELETE FROM market_orders WHERE order_id = ?", (order_id,))
-        cursor.execute("DELETE FROM counter_offers WHERE order_id = ?", (order_id,))
-        cursor.execute("DELETE FROM market_acceptances WHERE order_id = ?", (order_id,))
     else:
-        # Update order shares count
         cursor.execute(
             "UPDATE market_orders SET shares_count = ? WHERE order_id = ?",
-            (remaining, order_id)
+            (remaining, order_id),
         )
         cursor.execute(
             "UPDATE market_order_status SET status = 'PARTIAL', updated_at = CURRENT_TIMESTAMP WHERE order_id = ?",
-            (order_id,)
+            (order_id,),
         )
+
+    buyer_log_amount = -total_cost if order_type == "SELL" else (original_cost - total_cost)
+    if buyer_log_amount != 0:
+        cursor.execute(
+            """
+            INSERT INTO transaction_log (user_id, transaction_type, amount, amount_exact, description, party_id)
+            VALUES (?, 'market_trade', 0, ?, ?, ?)
+            """,
+            (buyer_id, format(Decimal(str(buyer_log_amount)), "f"), f"Market order #{order_id} settlement", party_id),
+        )
+    cursor.execute(
+        """
+        INSERT INTO transaction_log (user_id, transaction_type, amount, amount_exact, description, party_id)
+        VALUES (?, 'market_trade', 0, ?, ?, ?)
+        """,
+        (seller_id, format(Decimal(str(total_cost)), "f"), f"Sold {shares:.2f} shares from order #{order_id}", party_id),
+    )
+
+
+def ensure_wallet_account(cursor, user_id: int):
+    """Create an exact wallet from the legacy balance once, without overwriting it."""
+    cursor.execute(
+        """
+        INSERT OR IGNORE INTO wallet_accounts (user_id, wallet, savings)
+        SELECT user_id, CAST(balance AS TEXT), '0' FROM users WHERE user_id = ?
+        """,
+        (user_id,),
+    )
+    cursor.execute(
+        "INSERT OR IGNORE INTO wallet_accounts (user_id, wallet, savings) VALUES (?, '0', '0')",
+        (user_id,),
+    )
+
+
+def get_wallet_balances(cursor, user_id: int):
+    """Return exact wallet and savings balances as Decimal values."""
+    ensure_wallet_account(cursor, user_id)
+    row = cursor.execute(
+        "SELECT wallet, savings FROM wallet_accounts WHERE user_id = ?",
+        (user_id,),
+    ).fetchone()
+    return money_from_db(row["wallet"]), money_from_db(row["savings"])
+
+
+def adjust_wallet(cursor, user_id: int, delta):
+    """Apply a signed exact wallet delta inside a serialized transaction."""
+    if not cursor.connection.in_transaction:
+        cursor.execute("BEGIN IMMEDIATE")
+    current_wallet, current_savings = get_wallet_balances(cursor, user_id)
+    delta_value = money_from_db(delta)
+    next_wallet = add_signed_money(current_wallet, delta_value)
+    if next_wallet < 0:
+        raise ValueError("Insufficient wallet balance.")
+    set_wallet_balances(cursor, user_id, wallet=next_wallet)
+    return next_wallet
+
+
+def set_wallet_balances(cursor, user_id: int, *, wallet=None, savings=None):
+    """Update one or both exact account balances inside a serialized transaction."""
+    if not cursor.connection.in_transaction:
+        cursor.execute("BEGIN IMMEDIATE")
+    current_wallet, current_savings = get_wallet_balances(cursor, user_id)
+    next_wallet = current_wallet if wallet is None else parse_money(wallet)
+    next_savings = current_savings if savings is None else parse_money(savings)
+    cursor.execute("SELECT set_wallet_sync_suppressed(1)")
+    try:
+        cursor.execute(
+            """
+            UPDATE wallet_accounts
+            SET wallet = ?, savings = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE user_id = ?
+            """,
+            (money_to_db(next_wallet), money_to_db(next_savings), user_id),
+        )
+        # Keep the legacy balance as a compatibility mirror while it can be
+        # represented by a finite SQLite REAL. Exact TEXT remains authoritative.
+        try:
+            legacy_value = float(next_wallet)
+            if legacy_value != float("inf") and legacy_value == legacy_value:
+                cursor.execute(
+                    """
+                    INSERT INTO users (user_id, balance, message_count, premium_credits)
+                    VALUES (?, ?, 0, 0)
+                    ON CONFLICT(user_id) DO UPDATE SET balance = excluded.balance
+                    """,
+                    (user_id, legacy_value),
+                )
+            else:
+                cursor.execute(
+                    """
+                    INSERT OR IGNORE INTO users (user_id, balance, message_count, premium_credits)
+                    VALUES (?, 0, 0, 0)
+                    """,
+                    (user_id,),
+                )
+        except (OverflowError, ValueError):
+            cursor.execute(
+                "INSERT OR IGNORE INTO users (user_id, balance, message_count, premium_credits) VALUES (?, 0, 0, 0)",
+                (user_id,),
+            )
+    finally:
+        cursor.execute("SELECT set_wallet_sync_suppressed(0)")

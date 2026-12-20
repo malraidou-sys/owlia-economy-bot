@@ -1,5 +1,5 @@
 import discord
-from database import get_db
+from database import adjust_wallet, get_db, delete_entity_data
 from discord.ext import commands, tasks
 from views import StockBoardView
 import datetime
@@ -133,8 +133,10 @@ class EventsCog(commands.Cog):
                     return
 
         if len(message.content.strip()) > 4:
+            payout_notification = None
             with get_db() as conn:
                 cursor = conn.cursor()
+                cursor.execute("BEGIN IMMEDIATE")
 
                 cursor.execute(
                     """
@@ -159,13 +161,12 @@ class EventsCog(commands.Cog):
                         break
 
                 cursor.execute(
-                    "SELECT message_count, balance FROM users WHERE user_id = ?",
+                    "SELECT message_count FROM users WHERE user_id = ?",
                     (message.author.id,),
                 )
                 row = cursor.fetchone()
 
                 msg_count = row["message_count"] + 1
-                balance = row["balance"]
 
                 if msg_count >= 50:
                     msg_count = 0
@@ -182,24 +183,21 @@ class EventsCog(commands.Cog):
                         )
 
                     actual_payout = base_payout - tax_deducted
-                    balance += actual_payout
+                    adjust_wallet(cursor, message.author.id, actual_payout)
 
-                    try:
-                        if tax_deducted > 0:
-                            await message.author.send(
-                                f"💸 You hit 50 non-spam messages! Earned **${actual_payout:.2f}** "
-                                f"(**${tax_deducted:.2f}** was deducted as party tax)."
-                            )
-                        else:
-                            await message.author.send(
-                                "💸 You hit 50 non-spam messages in designated channels and earned **$1.00**!"
-                            )
-                    except discord.Forbidden:
-                        pass
+                    if tax_deducted > 0:
+                        payout_notification = (
+                            f"💸 You hit 50 non-spam messages! Earned **${actual_payout:.2f}** "
+                            f"(**${tax_deducted:.2f}** was deducted as party tax)."
+                        )
+                    else:
+                        payout_notification = (
+                            "💸 You hit 50 non-spam messages in designated channels and earned **$1.00**!"
+                        )
 
                 cursor.execute(
-                    "UPDATE users SET message_count = ?, balance = ? WHERE user_id = ?",
-                    (msg_count, balance, message.author.id),
+                    "UPDATE users SET message_count = ? WHERE user_id = ?",
+                    (msg_count, message.author.id),
                 )
 
                 if user_party:
@@ -224,6 +222,12 @@ class EventsCog(commands.Cog):
                     cursor.execute("INSERT INTO stock_history (party_id, price) VALUES (?, ?)", (party_id, cur_price))
 
                 conn.commit()
+
+            if payout_notification:
+                try:
+                    await message.author.send(payout_notification)
+                except discord.Forbidden:
+                    pass
 
     @tasks.loop(seconds=60.0)
     async def process_board_elections(self):
@@ -303,7 +307,7 @@ class EventsCog(commands.Cog):
                     )
                     
                     # Sync permissions for this company
-                    guild = self.bot.get_guild(1533217862100062238)  # TODO: Get from config
+                    guild = self.bot.get_guild(self.bot.GUILD_ID) if self.bot.GUILD_ID else None
                     if guild:
                         company_cog = self.bot.get_cog("CompanyCog")
                         if company_cog:
@@ -328,7 +332,20 @@ class EventsCog(commands.Cog):
     async def process_paychecks_and_votes(self):
         with get_db() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT * FROM company_paychecks")
+            cursor.execute("BEGIN IMMEDIATE")
+
+            # Payroll is due once every six hours, not on every 60-second loop.
+            now = datetime.datetime.utcnow()
+            now_text = now.strftime("%Y-%m-%d %H:%M:%S")
+            due_before = (now - datetime.timedelta(hours=6)).strftime("%Y-%m-%d %H:%M:%S")
+            cursor.execute(
+                """
+                SELECT * FROM company_paychecks
+                WHERE salary > 0
+                  AND (last_paid_at IS NULL OR last_paid_at <= ?)
+                """,
+                (due_before,),
+            )
             paychecks = cursor.fetchall()
 
             for pay in paychecks:
@@ -336,11 +353,41 @@ class EventsCog(commands.Cog):
                 comp_id = pay["company_id"]
                 u_id = pay["user_id"]
 
-                cursor.execute("SELECT treasury FROM parties WHERE party_id = ?", (comp_id,))
-                comp = cursor.fetchone()
-                if comp and comp["treasury"] >= salary and salary > 0:
-                    cursor.execute("UPDATE parties SET treasury = treasury - ? WHERE party_id = ?", (salary, comp_id))
-                    cursor.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (salary, u_id))
+                cursor.execute(
+                    """
+                    UPDATE parties
+                    SET treasury = treasury - ?
+                    WHERE party_id = ? AND treasury >= ?
+                    """,
+                    (salary, comp_id, salary),
+                )
+                if cursor.rowcount != 1:
+                    continue
+
+                cursor.execute(
+                    "INSERT OR IGNORE INTO users (user_id, balance, message_count, premium_credits) VALUES (?, 0, 0, 0)",
+                    (u_id,),
+                )
+                adjust_wallet(cursor, u_id, salary)
+                cursor.execute(
+                    """
+                    UPDATE company_paychecks
+                    SET last_paid_at = ?
+                    WHERE company_id = ? AND user_id = ?
+                    """,
+                    (now_text, comp_id, u_id),
+                )
+                cursor.execute(
+                    """
+                    INSERT INTO transaction_log
+                    (user_id, transaction_type, amount, description, party_id)
+                    VALUES (?, 'company_payroll', ?, ?, ?)
+                    """,
+                    (u_id, salary, f"Six-hour salary from {comp_id}", comp_id),
+                )
+
+            # Commit payroll before vote processing performs Discord network calls.
+            conn.commit()
 
             cursor.execute("SELECT * FROM company_votes WHERE status = 'OPEN'")
             votes = cursor.fetchall()
@@ -373,9 +420,7 @@ class EventsCog(commands.Cog):
                                 (comp_id, shares_add, sell_price)
                             )
                         elif vote["vote_type"] == "delete_company":
-                            cursor.execute("DELETE FROM parties WHERE party_id = ?", (comp_id,))
-                            cursor.execute("DELETE FROM shares WHERE party_id = ?", (comp_id,))
-                            cursor.execute("DELETE FROM market_orders WHERE party_id = ?", (comp_id,))
+                            delete_entity_data(cursor, comp_id)
 
             conn.commit()
 
