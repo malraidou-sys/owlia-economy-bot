@@ -180,6 +180,8 @@ def get_user_data() -> List[Dict]:
             SELECT 
                 u.user_id,
                 u.balance,
+                COALESCE(wa.wallet, CAST(u.balance AS TEXT)) AS wallet_exact,
+                COALESCE(wa.savings, '0') AS savings_exact,
                 u.message_count,
                 u.debt,
                 u.last_daily,
@@ -189,7 +191,8 @@ def get_user_data() -> List[Dict]:
                 COALESCE(SUM(s.shares_owned), 0) as total_shares_owned
             FROM users u
             LEFT JOIN shares s ON u.user_id = s.user_id
-            GROUP BY u.user_id
+            LEFT JOIN wallet_accounts wa ON u.user_id = wa.user_id
+            GROUP BY u.user_id, wa.wallet, wa.savings
             ORDER BY u.balance DESC
         """)
         return [dict_from_row(row) for row in cursor.fetchall()]
@@ -234,9 +237,12 @@ def get_transaction_data() -> List[Dict]:
         cursor.execute("""
             SELECT 
                 tl.*,
-                u.balance as user_balance
+                u.balance as user_balance,
+                wa.wallet as user_wallet_exact,
+                wa.savings as user_savings_exact
             FROM transaction_log tl
             LEFT JOIN users u ON tl.user_id = u.user_id
+            LEFT JOIN wallet_accounts wa ON tl.user_id = wa.user_id
             ORDER BY tl.timestamp DESC
             LIMIT 200
         """)
