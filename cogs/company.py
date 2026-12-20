@@ -939,8 +939,6 @@ class CompanyCog(commands.Cog):
         interaction: discord.Interaction,
         request_id: int
     ):
-        await interaction.response.defer(ephemeral=True)
-
         with get_db() as conn:
             cursor = conn.cursor()
             
@@ -956,14 +954,14 @@ class CompanyCog(commands.Cog):
             loan = cursor.fetchone()
             
             if not loan:
-                await interaction.followup.send(
+                await interaction.response.send_message(
                     SmartErrorMessages.loan_not_found(request_id),
                     ephemeral=True
                 )
                 return
 
             if loan["status"] != "APPROVED":
-                await interaction.followup.send(
+                await interaction.response.send_message(
                     f"❌ Loan #{request_id} is not approved (status: {loan['status']}).",
                     ephemeral=True
                 )
@@ -978,7 +976,7 @@ class CompanyCog(commands.Cog):
             balance = user_row["balance"] if user_row else 0.0
 
             if balance < total_owed:
-                await interaction.followup.send(
+                await interaction.response.send_message(
                     SmartErrorMessages.insufficient_funds(balance, total_owed, "repay_loan"),
                     ephemeral=True
                 )
@@ -1077,7 +1075,7 @@ class CompanyCog(commands.Cog):
             total_owed,
             execute_repayment
         )
-        await interaction.followup.send_modal(modal)
+        await interaction.response.send_modal(modal)
 
     @app_commands.command(
         name="delete_company",
