@@ -143,3 +143,13 @@ def test_failed_sell_trade_rolls_back_everything(tmp_path):
         assert conn.execute("SELECT balance FROM users WHERE user_id = 2").fetchone()[0] == 0.0
         assert conn.execute("SELECT shares_owned FROM shares WHERE user_id = 2 AND party_id = 'demo'").fetchone()[0] == 2.0
         assert conn.execute("SELECT status FROM market_acceptances WHERE acceptance_id = ?", (acceptance_id,)).fetchone()[0] == "PENDING"
+
+
+def test_paycheck_schema_tracks_last_payment_time(tmp_path):
+    make_database(tmp_path)
+    with database.get_db() as conn:
+        columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(company_paychecks)").fetchall()
+        }
+        assert "last_paid_at" in columns
