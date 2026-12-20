@@ -12,7 +12,7 @@ from aiohttp import web
 from database import get_db
 
 # ─── Configuration ──────────────────────────────────────────────
-API_PORT = 8081  # Different from the bot's API port (8080)
+API_PORT = int(os.getenv("STOCK_API_PORT", "8082"))  # Main bot API uses 8081
 
 # ─── Database Helpers ──────────────────────────────────────────
 def get_all_entities():
