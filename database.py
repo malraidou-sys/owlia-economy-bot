@@ -880,12 +880,15 @@ async def execute_trade(
             if cursor.rowcount != 1:
                 raise ValueError("Buyer no longer has enough funds to cover the counter price.")
 
-    cursor.execute(
-        "UPDATE shares SET shares_owned = shares_owned - ? WHERE user_id = ? AND party_id = ? AND shares_owned >= ?",
-        (shares, seller_id, party_id, shares),
-    )
-    if cursor.rowcount != 1:
-        raise ValueError("Seller no longer owns enough shares.")
+    # SELL orders escrow their shares when the listing is created.
+    # BUY orders do not escrow seller shares, so validate and debit them here.
+    if order_type == "BUY":
+        cursor.execute(
+            "UPDATE shares SET shares_owned = shares_owned - ? WHERE user_id = ? AND party_id = ? AND shares_owned >= ?",
+            (shares, seller_id, party_id, shares),
+        )
+        if cursor.rowcount != 1:
+            raise ValueError("Seller no longer owns enough shares.")
 
     cursor.execute(
         """
