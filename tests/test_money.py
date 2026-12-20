@@ -61,7 +61,7 @@ def test_money_format_uses_suffixes_without_float_conversion():
     assert format_money("1 10^1000") == "$1e1000"
 
 
-@pytest.mark.parametrize("raw", ["", "abc", "NaN", "Infinity", "-1", "1XYZ", "1 10^10001"])
+@pytest.mark.parametrize("raw", ["", "abc", "NaN", "Infinity", "-1", "1XYZ", "1 10^10001", "1 10^" + "9" * 5000])
 def test_invalid_money_is_rejected(raw):
     with pytest.raises(MoneyError):
         parse_money(raw)
