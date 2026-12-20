@@ -1337,10 +1337,12 @@ class CompanyCog(commands.Cog):
 
         with get_db() as conn:
             cursor = conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE")
             cursor.execute("SELECT balance, debt FROM users WHERE user_id = ?", (interaction.user.id,))
             user_row = cursor.fetchone()
             
             if not user_row:
+                conn.rollback()
                 await interaction.followup.send("❌ User not found.")
                 return
 
@@ -1348,10 +1350,12 @@ class CompanyCog(commands.Cog):
             debt = user_row["debt"] or 0.0
 
             if debt <= 0:
+                conn.rollback()
                 await interaction.followup.send("✅ You have no debt to pay.")
                 return
 
             if balance < amount:
+                conn.rollback()
                 await interaction.followup.send(
                     SmartErrorMessages.insufficient_funds(balance, amount, "pay_debt"),
                     ephemeral=True
