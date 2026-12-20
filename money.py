@@ -49,7 +49,10 @@ def parse_money(value: MoneyInput, *, allow_zero: bool = True) -> Decimal:
             suffix = (match.group(2) or "").upper()
             if suffix:
                 if suffix.startswith("10^"):
-                    exponent = int(suffix[3:])
+                    exponent_text = suffix[3:]
+                    if len(exponent_text) > 5:
+                        raise MoneyError("Exponent must be between 0 and 10000.")
+                    exponent = int(exponent_text)
                     if not 0 <= exponent <= 10000:
                         raise MoneyError("Exponent must be between 0 and 10000.")
                     with localcontext() as ctx:
