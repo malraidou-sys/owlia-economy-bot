@@ -144,6 +144,22 @@ def subtract_money(left: MoneyInput, right: MoneyInput) -> Decimal:
     return result
 
 
+def add_signed_money(left: Decimal, right: Decimal) -> Decimal:
+    """Add finite Decimal values, including signed deltas, without rounding."""
+    if not left.is_finite() or not right.is_finite():
+        raise MoneyError("Money must be finite.")
+    with localcontext() as ctx:
+        ctx.prec = _work_precision(left, right)
+        return left + right
+
+
+def signed_difference(left: MoneyInput, right: MoneyInput) -> Decimal:
+    left_value, right_value = parse_money(left), parse_money(right)
+    with localcontext() as ctx:
+        ctx.prec = _work_precision(left_value, right_value)
+        return left_value - right_value
+
+
 def divide_money(value: MoneyInput, divisor: int) -> Decimal:
     if isinstance(divisor, bool) or not isinstance(divisor, int) or divisor <= 0:
         raise MoneyError("Divisor must be a positive integer.")
