@@ -277,6 +277,7 @@ class BuyFromBotView(discord.ui.View):
             )
             p_data = cursor.fetchone()
             if not p_data:
+                conn.rollback()
                 await interaction.response.send_message(
                     "❌ This entity is no longer available.", ephemeral=True
                 )
@@ -290,6 +291,7 @@ class BuyFromBotView(discord.ui.View):
             available_shares = max(0.0, p_data["total_shares"] - owned_row["owned"])
             current_price = p_data["treasury"] / p_data["total_shares"] if p_data["total_shares"] > 0 else 0.0
             if abs(current_price - self.price_per_share) > 1e-9:
+                conn.rollback()
                 await interaction.response.send_message(
                     "❌ The share price changed while this menu was open. Please open a new purchase menu.",
                     ephemeral=True,
@@ -297,6 +299,7 @@ class BuyFromBotView(discord.ui.View):
                 return
 
             if available_shares < self.shares:
+                conn.rollback()
                 await interaction.response.send_message(
                     f"❌ Only {available_shares:.2f} unissued shares remain.",
                     ephemeral=True,
@@ -304,6 +307,7 @@ class BuyFromBotView(discord.ui.View):
                 return
 
             if user_bal < total_cost:
+                conn.rollback()
                 await interaction.response.send_message(
                     f"❌ Insufficient funds! Total cost: **${total_cost:.2f}**, Balance: **${user_bal:.2f}**.",
                     ephemeral=True,
@@ -316,6 +320,7 @@ class BuyFromBotView(discord.ui.View):
                 (total_cost, interaction.user.id, total_cost),
             )
             if cursor.rowcount != 1:
+                conn.rollback()
                 await interaction.response.send_message(
                     "❌ Your balance changed and is no longer sufficient.",
                     ephemeral=True,
