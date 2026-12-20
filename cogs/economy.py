@@ -87,7 +87,6 @@ class EconomyCog(commands.Cog):
         amount="Amount to send"
     )
     @safety_wrapper("financial")
-    @financial_safety(required_balance=True)
     async def pay(
         self,
         interaction: discord.Interaction,
@@ -123,8 +122,8 @@ class EconomyCog(commands.Cog):
 
             if sender_bal < amount:
                 await interaction.response.send_message(
-                    SmartErrorMessages.insufficient_funds(sender_bal, amount, "pay"),
-                    ephemeral=True
+                    f"❌ Insufficient funds. Wallet: {format_money(sender_bal)} | Required: {format_money(amount)}.",
+                    ephemeral=True,
                 )
                 return
 
