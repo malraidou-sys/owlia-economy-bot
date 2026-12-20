@@ -261,6 +261,9 @@ def test_legacy_paycheck_table_is_migrated(tmp_path):
         conn.execute(
             "INSERT INTO company_paychecks (company_id, user_id, salary) VALUES ('legacy', 42, 25.0)"
         )
+        conn.execute(
+            "INSERT INTO users (user_id, balance, message_count, premium_credits) VALUES (42, 1234.5, 0, 0)"
+        )
 
     database.DB_NAME = str(legacy_path)
     database.init_db()
@@ -275,5 +278,10 @@ def test_legacy_paycheck_table_is_migrated(tmp_path):
             "SELECT last_paid_at FROM company_paychecks WHERE company_id = 'legacy' AND user_id = 42"
         ).fetchone()
         assert migrated["last_paid_at"] is not None
+        wallet = conn.execute(
+            "SELECT wallet, savings FROM wallet_accounts WHERE user_id = 42"
+        ).fetchone()
+        assert wallet["wallet"] == "1234.5"
+        assert wallet["savings"] == "0"
         assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
