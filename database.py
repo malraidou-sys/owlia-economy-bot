@@ -1136,7 +1136,9 @@ def get_wallet_balances(cursor, user_id: int):
 
 
 def adjust_wallet(cursor, user_id: int, delta):
-    """Apply a signed exact wallet delta inside the caller's transaction."""
+    """Apply a signed exact wallet delta inside a serialized transaction."""
+    if not cursor.connection.in_transaction:
+        cursor.execute("BEGIN IMMEDIATE")
     current_wallet, current_savings = get_wallet_balances(cursor, user_id)
     delta_value = money_from_db(delta)
     next_wallet = add_signed_money(current_wallet, delta_value)
@@ -1147,7 +1149,9 @@ def adjust_wallet(cursor, user_id: int, delta):
 
 
 def set_wallet_balances(cursor, user_id: int, *, wallet=None, savings=None):
-    """Update one or both exact account balances inside the caller's transaction."""
+    """Update one or both exact account balances inside a serialized transaction."""
+    if not cursor.connection.in_transaction:
+        cursor.execute("BEGIN IMMEDIATE")
     current_wallet, current_savings = get_wallet_balances(cursor, user_id)
     next_wallet = current_wallet if wallet is None else parse_money(wallet)
     next_savings = current_savings if savings is None else parse_money(savings)
