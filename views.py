@@ -288,6 +288,13 @@ class BuyFromBotView(discord.ui.View):
             )
             owned_row = cursor.fetchone()
             available_shares = max(0.0, p_data["total_shares"] - owned_row["owned"])
+            current_price = p_data["treasury"] / p_data["total_shares"] if p_data["total_shares"] > 0 else 0.0
+            if abs(current_price - self.price_per_share) > 1e-9:
+                await interaction.response.send_message(
+                    "❌ The share price changed while this menu was open. Please open a new purchase menu.",
+                    ephemeral=True,
+                )
+                return
 
             if available_shares < self.shares:
                 await interaction.response.send_message(
@@ -333,9 +340,7 @@ class BuyFromBotView(discord.ui.View):
                 (interaction.user.id, "buy_from_bot", -total_cost, f"Purchased {self.shares:.2f} shares from bot at ${self.price_per_share:.2f} each", self.party_id)
             )
             
-            # Get current price for display
-            current_price = p_data["treasury"] / p_data["total_shares"] if p_data["total_shares"] > 0 else 0.0
-            
+            # Commit after the balance and unissued-share checks pass.
             conn.commit()
 
         button.disabled = True
