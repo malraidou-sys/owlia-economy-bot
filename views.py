@@ -1238,26 +1238,29 @@ class PendingAcceptanceView(discord.ui.View):
             return
         
         # Execute the trade
-        with get_db() as conn:
-            cursor = conn.cursor()
-            
-            buyer_id = self.acceptance["user_id"]
-            seller_id = self.order["user_id"]
-            
-            # The order is from the seller (SELL order), the acceptance is from a buyer
-            await execute_trade(
-                conn,
-                cursor,
-                buyer_id,
-                seller_id,
-                self.order["party_id"],
-                self.acceptance["shares_count"],
-                self.order["price_per_share"],
-                "SELL",
-                self.order["order_id"],
-                self.acceptance["acceptance_id"]
+        buyer_id = self.acceptance["user_id"]
+        seller_id = self.order["user_id"]
+        try:
+            with get_db() as conn:
+                cursor = conn.cursor()
+                await execute_trade(
+                    conn,
+                    cursor,
+                    buyer_id,
+                    seller_id,
+                    self.order["party_id"],
+                    self.acceptance["shares_count"],
+                    self.order["price_per_share"],
+                    self.order["order_type"],
+                    self.order["order_id"],
+                    self.acceptance["acceptance_id"]
+                )
+                conn.commit()
+        except ValueError as exc:
+            await interaction.response.send_message(
+                f"❌ Trade could not be completed: {exc}", ephemeral=True
             )
-            conn.commit()
+            return
         
         await interaction.response.edit_message(
             content=f"✅ Trade executed! {self.acceptance['shares_count']:.2f} shares sold to <@{buyer_id}> at ${self.order['price_per_share']:.2f}.",
@@ -1385,20 +1388,28 @@ class CounterSelect(discord.ui.Select):
                     )
                     return
 
-            # Execute trade with the counter-offer price
-            await execute_trade(
-                conn,
-                cursor,
-                buyer_id,
-                seller_id,
-                self.order["party_id"],
-                self.order["shares_count"],
-                selected_offer["price"],
-                self.order["order_type"],
-                self.order["order_id"],
-                None  # No acceptance ID for counter-offers
-            )
-            conn.commit()
+            # Execute trade with the counter-offer price. The database layer
+            # revalidates funds, shares, and remaining order quantity atomically.
+            try:
+                await execute_trade(
+                    conn,
+                    cursor,
+                    buyer_id,
+                    seller_id,
+                    self.order["party_id"],
+                    self.order["shares_count"],
+                    selected_offer["price"],
+                    self.order["order_type"],
+                    self.order["order_id"],
+                    None
+                )
+                conn.commit()
+            except ValueError as exc:
+                conn.rollback()
+                await interaction.response.send_message(
+                    f"❌ Trade could not be completed: {exc}", ephemeral=True
+                )
+                return
 
         await interaction.response.edit_message(
             content=f"✅ Counter-offer from User {selected_offer['user_id']} Accepted at **${selected_offer['price']:.2f}**!",
