@@ -328,7 +328,20 @@ class EventsCog(commands.Cog):
     async def process_paychecks_and_votes(self):
         with get_db() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT * FROM company_paychecks")
+            cursor.execute("BEGIN IMMEDIATE")
+
+            # Payroll is due once every six hours, not on every 60-second loop.
+            now = datetime.datetime.utcnow()
+            now_text = now.strftime("%Y-%m-%d %H:%M:%S")
+            due_before = (now - datetime.timedelta(hours=6)).strftime("%Y-%m-%d %H:%M:%S")
+            cursor.execute(
+                """
+                SELECT * FROM company_paychecks
+                WHERE salary > 0
+                  AND (last_paid_at IS NULL OR last_paid_at <= ?)
+                """,
+                (due_before,),
+            )
             paychecks = cursor.fetchall()
 
             for pay in paychecks:
@@ -336,11 +349,41 @@ class EventsCog(commands.Cog):
                 comp_id = pay["company_id"]
                 u_id = pay["user_id"]
 
-                cursor.execute("SELECT treasury FROM parties WHERE party_id = ?", (comp_id,))
-                comp = cursor.fetchone()
-                if comp and comp["treasury"] >= salary and salary > 0:
-                    cursor.execute("UPDATE parties SET treasury = treasury - ? WHERE party_id = ?", (salary, comp_id))
-                    cursor.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (salary, u_id))
+                cursor.execute(
+                    """
+                    UPDATE parties
+                    SET treasury = treasury - ?
+                    WHERE party_id = ? AND treasury >= ?
+                    """,
+                    (salary, comp_id, salary),
+                )
+                if cursor.rowcount != 1:
+                    continue
+
+                cursor.execute(
+                    """
+                    INSERT INTO users (user_id, balance, message_count, premium_credits)
+                    VALUES (?, ?, 0, 0)
+                    ON CONFLICT(user_id) DO UPDATE SET balance = balance + excluded.balance
+                    """,
+                    (u_id, salary),
+                )
+                cursor.execute(
+                    """
+                    UPDATE company_paychecks
+                    SET last_paid_at = ?
+                    WHERE company_id = ? AND user_id = ?
+                    """,
+                    (now_text, comp_id, u_id),
+                )
+                cursor.execute(
+                    """
+                    INSERT INTO transaction_log
+                    (user_id, transaction_type, amount, description, party_id)
+                    VALUES (?, 'company_payroll', ?, ?, ?)
+                    """,
+                    (u_id, salary, f"Six-hour salary from {comp_id}", comp_id),
+                )
 
             cursor.execute("SELECT * FROM company_votes WHERE status = 'OPEN'")
             votes = cursor.fetchall()
