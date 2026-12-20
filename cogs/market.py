@@ -125,6 +125,7 @@ class MarketCog(commands.Cog):
                         )
                         live_party = cursor.fetchone()
                         if not live_party or live_party["total_shares"] <= 0:
+                            conn.rollback()
                             await modal_interaction.response.send_message(
                                 "❌ This entity is no longer available.",
                                 ephemeral=True,
@@ -138,12 +139,14 @@ class MarketCog(commands.Cog):
                         available_ai_shares = max(0.0, live_party["total_shares"] - live_owned)
                         live_price = live_party["treasury"] / live_party["total_shares"]
                         if available_ai_shares < shares:
+                            conn.rollback()
                             await modal_interaction.response.send_message(
                                 f"❌ Only {available_ai_shares:.2f} unissued shares remain.",
                                 ephemeral=True,
                             )
                             return
                         if abs(live_price - actual_price) > 1e-9:
+                            conn.rollback()
                             await modal_interaction.response.send_message(
                                 "❌ The share price changed while the confirmation was open. Please create the purchase again.",
                                 ephemeral=True,
@@ -154,6 +157,7 @@ class MarketCog(commands.Cog):
                             (total_cost, interaction.user.id, total_cost),
                         )
                         if cursor.rowcount != 1:
+                            conn.rollback()
                             await modal_interaction.response.send_message(
                                 "❌ Your balance changed and is no longer sufficient for this purchase.",
                                 ephemeral=True,
